@@ -65,20 +65,27 @@ def _resolve_llm_gateway(cfg: dict[str, Any]) -> tuple[str, str] | None:
 def _build_chat_model(cfg: dict[str, Any]):
     gateway = _resolve_llm_gateway(cfg)
     if gateway:
-        from langchain_openai import ChatOpenAI
+        from langchain_anthropic import ChatAnthropic
 
         url, key = gateway
-        logger.info("Using LLM gateway: %s", url)
-        return ChatOpenAI(
-            model="anthropic/claude-sonnet-4-5-20250929",
+        # Gateway Claude aliases go through Anthropic Messages (/v1/messages),
+        # not OpenAI chat/completions — same pattern as rag-managed-kb.
+        model = (
+            (cfg.get("llm_gateway_model") or cfg.get("chat_model_id") or "")
+            .strip()
+            or "claude-sonnet-5"
+        )
+        logger.info("Using LLM gateway (Anthropic): %s model=%s", url, model)
+        return ChatAnthropic(
+            model=model,
             api_key=key,
-            base_url=f"{url}/v1",
-            temperature=0.2,
+            base_url=url,
             max_tokens=4096,
+            default_headers={"Authorization": f"Bearer {key}"},
         )
 
     region = cfg.get("region") or "us-west-2"
-    model_id = cfg.get("chat_model_id") or "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    model_id = cfg.get("chat_model_id") or "us.anthropic.claude-sonnet-5"
     logger.info("Using Bedrock Converse: %s @ %s", model_id, region)
     return ChatBedrockConverse(
         model=model_id,

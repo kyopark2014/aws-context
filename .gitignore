@@ -18,6 +18,9 @@ memory/
 .env
 .env.*
 
+# test_app run_local.sh import shim (ln -s . application)
+test_app/application
+
 # OS / IDE
 .DS_Store
 .idea/
