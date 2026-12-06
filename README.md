@@ -3,6 +3,7 @@
 ## 목차
 
 - [개요](#개요)
+- [설치 및 테스트 UI](#설치-및-테스트-ui)
 - [해결하는 문제](#해결하는-문제)
 - [핵심 개념 및 구성 요소](#핵심-개념-및-구성-요소)
 - [에이전트가 활용하는 4가지 방법](#에이전트가-활용하는-4가지-방법)
@@ -14,6 +15,52 @@
 - [코드 예제 — 검색하기](#코드-예제--검색하기)
 - [API 선택 가이드](#api-선택-가이드)
 - [참고 자료](#참고-자료)
+
+## 설치 및 테스트 UI
+
+이 프로젝트는 `rag-managed-kb` Managed Knowledge Base와 `analytics-for-bus-schedule`의 Glue `businfo` 데이터를 AWS Context에 연결합니다.
+
+### 1. 인프라
+
+사전 조건: `rag-managed-kb` Managed KB가 ACTIVE이고, Glue DB `businfo`가 있어야 합니다.
+
+```bash
+cd aws-context
+python3 installer.py    # Agent Context + Connections + IAM + businfo_parquet
+# python3 uninstaller.py --yes   # 삭제 (KB/원본 businfo는 유지)
+```
+
+### 2. Agent UI (`rag-managed-kb`와 동일 스택)
+
+```bash
+cd aws-context
+pip3 install -r requirements.txt
+./run_local.sh
+# Open http://localhost:8502
+```
+
+| 경로 | 설명 | 포트 |
+|------|------|------|
+| `application/` | 정식 Agent UI (tasks / SSE chat / MCP / skills) | **8502** |
+| `test_app/` | 초기 콘솔 UI (Search/SQL/Retrieve 직접 호출) | 8503 (`test_app/run_local.sh`) |
+
+기본 MCP는 **`search-context`**(Skills over MCP)입니다. Config 드로어에서 추가 MCP를 고를 수 있습니다.
+
+### 3. search-context MCP (Skills over MCP)
+
+`ob-note/MCP/use-vault`과 동일한 SEP-2640 패턴입니다.
+
+```
+MCP/search-context/
+├── mcp_server_search_context.py   # tools + extensions=[skills]
+├── context_skills.py              # skills/list · skills/get
+├── context_client.py              # boto3 Context API
+└── skills/search-context/SKILL.md
+```
+
+`application/mcp_config.py`가 stdio로 등록하고, LangGraph 에이전트가 MCP 도구 + `skill://search-context`를 사용합니다.
+
+> `businfo` 원본(JSON + `YYYY/MM/DD/HH` 파티션)은 Context ExecuteSql이 거절할 수 있어, installer가 Athena CTAS로 `businfo_parquet` 스냅샷을 만듭니다.
 
 ## 개요
 

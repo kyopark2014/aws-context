@@ -1,0 +1,842 @@
+#!/usr/bin/env python3
+"""
+AWS Context installer.
+
+Creates:
+  1) Glue Data Catalog connection scoped to analytics-for-bus-schedule `businfo`
+  2) Bedrock Managed Knowledge Base connection from rag-managed-kb
+  3) Agent Context that maps both connections
+  4) IAM ingestion / data-access roles
+
+Does NOT create the Managed KB or businfo Glue/S3 pipeline — those must already exist.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+project_name = "aws-context"
+region = "us-west-2"  # Must match rag-managed-kb Managed KB region
+
+ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = ROOT / "config.json"
+RAG_CONFIG_PATH = ROOT.parent / "rag-managed-kb" / "application" / "config.json"
+BUS_CONFIG_PATH = ROOT.parent / "analytics-for-bus-schedule" / "config.json"
+
+GLUE_DATABASE = "businfo"
+GLUE_TABLE = "businfo"
+# Context ExecuteSql rejects JSON tables with non-Hive partition paths
+# (YYYY/MM/DD/HH). Materialize a flat Parquet table for reliable querying.
+GLUE_QUERY_TABLE = "businfo_parquet"
+AGENT_CONTEXT_NAME = "aws-context"
+GLUE_CONNECTION_NAME = "aws-context-glue-businfo"
+KB_CONNECTION_NAME = "aws-context-managed-kb"
+
+DATA_ONTOLOGY_ARN = f"arn:aws:context:{region}::ontology/data"
+ENTERPRISE_ONTOLOGY_ARN = f"arn:aws:context:{region}::ontology/enterprise"
+BUSINESS_PROCESS_ONTOLOGY_ARN = f"arn:aws:context:{region}::ontology/business-process"
+
+
+def setup_logging(level: int = logging.INFO) -> logging.Logger:
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s - %(levelname)s - %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        handlers=[logging.StreamHandler()],
+    )
+    return logging.getLogger(__name__)
+
+
+logger = setup_logging()
+
+sts = boto3.client("sts", region_name=region)
+account_id = sts.get_caller_identity()["Account"]
+
+iam = boto3.client("iam", region_name=region)
+glue = boto3.client("glue", region_name=region)
+athena = boto3.client("athena", region_name=region)
+bedrock_agent = boto3.client("bedrock-agent", region_name=region)
+context = boto3.client(
+    "context",
+    region_name=region,
+    config=Config(read_timeout=180, retries={"max_attempts": 10}),
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def load_json(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
+    with path.open(encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_config(data: Dict[str, Any]) -> None:
+    with CONFIG_PATH.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    logger.info(f"Saved config → {CONFIG_PATH}")
+
+
+def resolve_knowledge_base() -> Dict[str, str]:
+    """Prefer rag-managed-kb config; fall back to live Bedrock lookup by name."""
+    rag = load_json(RAG_CONFIG_PATH)
+    kb_id = rag.get("knowledge_base_id")
+    if kb_id:
+        kb = bedrock_agent.get_knowledge_base(knowledgeBaseId=kb_id)["knowledgeBase"]
+        if kb.get("status") != "ACTIVE":
+            raise RuntimeError(f"Managed KB {kb_id} status={kb.get('status')}")
+        return {
+            "knowledge_base_id": kb_id,
+            "knowledge_base_arn": kb["knowledgeBaseArn"],
+            "knowledge_base_name": kb.get("name", "rag-managed-kb"),
+            "data_source_id": rag.get("data_source_id", ""),
+            "s3_bucket": rag.get("s3_bucket", ""),
+            "s3_docs_prefix": rag.get("s3_docs_prefix", ""),
+        }
+
+    # Fallback: find by name
+    paginator = bedrock_agent.get_paginator("list_knowledge_bases")
+    for page in paginator.paginate():
+        for item in page.get("knowledgeBaseSummaries", []):
+            if item.get("name") == "rag-managed-kb" and item.get("status") == "ACTIVE":
+                kb = bedrock_agent.get_knowledge_base(
+                    knowledgeBaseId=item["knowledgeBaseId"]
+                )["knowledgeBase"]
+                return {
+                    "knowledge_base_id": item["knowledgeBaseId"],
+                    "knowledge_base_arn": kb["knowledgeBaseArn"],
+                    "knowledge_base_name": "rag-managed-kb",
+                    "data_source_id": "",
+                    "s3_bucket": "",
+                    "s3_docs_prefix": "",
+                }
+    raise RuntimeError(
+        "rag-managed-kb Managed Knowledge Base not found. "
+        "Run rag-managed-kb/installer.py first."
+    )
+
+
+def resolve_businfo() -> Dict[str, str]:
+    """Validate Glue businfo database/table and resolve S3 location."""
+    bus_cfg = load_json(BUS_CONFIG_PATH)
+    try:
+        glue.get_database(Name=GLUE_DATABASE)
+    except ClientError as e:
+        raise RuntimeError(
+            f"Glue database '{GLUE_DATABASE}' not found. "
+            "Install analytics-for-bus-schedule first."
+        ) from e
+
+    table = glue.get_table(DatabaseName=GLUE_DATABASE, Name=GLUE_TABLE)["Table"]
+    location = (table.get("StorageDescriptor") or {}).get("Location", "")
+    bucket = bus_cfg.get("bucketName") or f"businfo-{account_id}-{region}"
+    if location.startswith("s3://"):
+        bucket = location[5:].split("/", 1)[0]
+
+    return {
+        "glue_database": GLUE_DATABASE,
+        "glue_table": GLUE_TABLE,
+        "glue_table_arn": (
+            f"arn:aws:glue:{region}:{account_id}:table/{GLUE_DATABASE}/{GLUE_TABLE}"
+        ),
+        "glue_query_table": GLUE_QUERY_TABLE,
+        "glue_query_table_arn": (
+            f"arn:aws:glue:{region}:{account_id}:table/{GLUE_DATABASE}/{GLUE_QUERY_TABLE}"
+        ),
+        "s3_bucket": bucket,
+        "s3_location": location or f"s3://{bucket}/businfo/",
+        "catalog_arn": f"arn:aws:glue:{region}:{account_id}:catalog",
+    }
+
+
+def _run_athena(sql: str, database: str, output_location: str, timeout: int = 180) -> str:
+    qe = athena.start_query_execution(
+        QueryString=sql,
+        QueryExecutionContext={"Database": database},
+        ResultConfiguration={"OutputLocation": output_location},
+    )["QueryExecutionId"]
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        status = athena.get_query_execution(QueryExecutionId=qe)["QueryExecution"][
+            "Status"
+        ]
+        state = status["State"]
+        if state == "SUCCEEDED":
+            return qe
+        if state in ("FAILED", "CANCELLED"):
+            raise RuntimeError(
+                f"Athena {state}: {status.get('StateChangeReason', status)}"
+            )
+        time.sleep(1)
+    raise TimeoutError(f"Athena query {qe} timed out")
+
+
+def ensure_businfo_parquet_table(bus: Dict[str, str]) -> Dict[str, str]:
+    """
+    Materialize a non-partitioned Parquet table for AWS Context ExecuteSql.
+
+    Firehose lands JSON under YYYY/MM/DD/HH (non-Hive). Context rejects those
+    partitions for CSV/JSON tables; Parquet without partitions works.
+    """
+    logger.info("[2.5/7] Ensuring Glue query table (Parquet) for ExecuteSql")
+    bucket = bus["s3_bucket"]
+    ext_location = f"s3://{bucket}/{GLUE_QUERY_TABLE}/"
+    athena_out = f"s3://aws-athena-query-results-{account_id}-{region}/"
+
+    exists = False
+    try:
+        glue.get_table(DatabaseName=GLUE_DATABASE, Name=GLUE_QUERY_TABLE)
+        exists = True
+    except ClientError as e:
+        if e.response["Error"]["Code"] not in ("EntityNotFoundException",):
+            raise
+
+    if exists:
+        # Refresh snapshot so smoke tests see current businfo rows.
+        logger.info(f"  Refreshing {GLUE_QUERY_TABLE} via Athena CTAS")
+        _run_athena(f"DROP TABLE IF EXISTS {GLUE_QUERY_TABLE}", GLUE_DATABASE, athena_out)
+        # DROP TABLE removes metadata only for managed CTAS; clear leftover objects.
+        s3 = boto3.client("s3", region_name=region)
+        paginator = s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=bucket, Prefix=f"{GLUE_QUERY_TABLE}/"):
+            objs = [{"Key": o["Key"]} for o in page.get("Contents", [])]
+            if objs:
+                s3.delete_objects(Bucket=bucket, Delete={"Objects": objs})
+
+    _run_athena(
+        f"""
+        CREATE TABLE {GLUE_QUERY_TABLE}
+        WITH (
+          format = 'PARQUET',
+          external_location = '{ext_location}'
+        ) AS
+        SELECT timestamp, routeid, remainseatcnt, plateno, predicttime,
+               partition_0, partition_1, partition_2, partition_3
+        FROM {GLUE_TABLE}
+        """.strip(),
+        GLUE_DATABASE,
+        athena_out,
+    )
+    table = glue.get_table(DatabaseName=GLUE_DATABASE, Name=GLUE_QUERY_TABLE)["Table"]
+    logger.info(
+        f"  ✓ {GLUE_QUERY_TABLE} @ {table['StorageDescriptor'].get('Location')}"
+    )
+    return {
+        "glue_query_table": GLUE_QUERY_TABLE,
+        "glue_query_table_arn": bus["glue_query_table_arn"],
+        "glue_query_s3_location": ext_location,
+    }
+
+
+def ensure_catalog_discovery() -> str:
+    """Enable Glue auto-discovery (required for Context metadata push)."""
+    logger.info("[1/7] Ensuring Glue catalog auto-discovery")
+    current = glue.get_catalog_discovery().get("Mode", "OPTED_OUT")
+    if current == "OPTED_IN":
+        logger.info("  ✓ Already OPTED_IN")
+        return current
+
+    glue.put_catalog_discovery(Mode="OPTED_IN")
+    mode = glue.get_catalog_discovery().get("Mode", "UNKNOWN")
+    logger.info(f"  ✓ Enabled auto-discovery → {mode}")
+    return mode
+
+
+def create_or_update_role(
+    role_name: str,
+    trust_policy: Dict[str, Any],
+    description: str,
+) -> str:
+    try:
+        resp = iam.create_role(
+            RoleName=role_name,
+            AssumeRolePolicyDocument=json.dumps(trust_policy),
+            Description=description,
+            Path="/",
+        )
+        role_arn = resp["Role"]["Arn"]
+        logger.info(f"  ✓ Created role: {role_name}")
+        time.sleep(8)  # allow IAM propagation
+        return role_arn
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "EntityAlreadyExists":
+            raise
+        iam.update_assume_role_policy(
+            RoleName=role_name,
+            PolicyDocument=json.dumps(trust_policy),
+        )
+        role_arn = iam.get_role(RoleName=role_name)["Role"]["Arn"]
+        logger.info(f"  ✓ Reusing role: {role_name}")
+        return role_arn
+
+
+def put_inline_policy(role_name: str, policy_name: str, document: Dict[str, Any]) -> None:
+    iam.put_role_policy(
+        RoleName=role_name,
+        PolicyName=policy_name,
+        PolicyDocument=json.dumps(document),
+    )
+
+
+def create_iam_roles(kb_arn: str, bus: Dict[str, str]) -> Dict[str, str]:
+    """Create ingestion + data-access roles for Glue and Managed KB."""
+    logger.info("[2/7] Creating IAM roles")
+
+    catalog_arn = bus["catalog_arn"]
+    bucket = bus["s3_bucket"]
+    db = bus["glue_database"]
+
+    glue_ingestion_name = f"role-context-glue-ingestion-for-{project_name}"
+    glue_access_name = f"role-context-glue-access-for-{project_name}"
+    kb_ingestion_name = f"role-context-kb-ingestion-for-{project_name}"
+    kb_access_name = f"role-context-kb-access-for-{project_name}"
+
+    glue_ingestion_arn = create_or_update_role(
+        glue_ingestion_name,
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "AllowGlueToAssumeRole",
+                    "Effect": "Allow",
+                    "Principal": {"Service": "glue.amazonaws.com"},
+                    "Action": "sts:AssumeRole",
+                    "Condition": {
+                        "StringEquals": {"aws:SourceAccount": account_id},
+                        "ArnLike": {
+                            "aws:SourceArn": [
+                                catalog_arn,
+                                f"{catalog_arn}/*",
+                            ]
+                        },
+                    },
+                }
+            ],
+        },
+        "AWS Context Glue Data Catalog ingestion role",
+    )
+    put_inline_policy(
+        glue_ingestion_name,
+        "context-glue-ingestion",
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "IngestFromGlueDataCatalog",
+                    "Effect": "Allow",
+                    "Action": "context:IngestAgentContext",
+                    "Resource": "*",
+                    "Condition": {
+                        "ArnLike": {
+                            "context:SourceArn": [
+                                catalog_arn,
+                                f"{catalog_arn}/*",
+                            ]
+                        },
+                        "StringEquals": {
+                            "aws:ResourceAccount": "${aws:PrincipalAccount}"
+                        },
+                    },
+                },
+                {
+                    "Sid": "SendGlueMetadata",
+                    "Effect": "Allow",
+                    "Action": "glue:SendMetadata",
+                    "Resource": catalog_arn,
+                },
+            ],
+        },
+    )
+
+    glue_access_arn = create_or_update_role(
+        glue_access_name,
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "AllowAWSContextToAssumeRole",
+                    "Effect": "Allow",
+                    "Principal": {"Service": "context.amazonaws.com"},
+                    "Action": ["sts:AssumeRole", "sts:SetContext"],
+                    "Condition": {
+                        "StringEquals": {"aws:SourceAccount": account_id},
+                        "ArnLike": {
+                            "aws:SourceArn": f"arn:aws:context:{region}:{account_id}:*"
+                        },
+                    },
+                }
+            ],
+        },
+        "AWS Context Glue data access role for businfo",
+    )
+    put_inline_policy(
+        glue_access_name,
+        "context-glue-data-access",
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "ReadGlueTable",
+                    "Effect": "Allow",
+                    "Action": [
+                        "glue:GetDatabase",
+                        "glue:GetDatabases",
+                        "glue:GetTable",
+                        "glue:GetTables",
+                        "glue:GetPartition",
+                        "glue:GetPartitions",
+                    ],
+                    "Resource": [
+                        catalog_arn,
+                        f"arn:aws:glue:{region}:{account_id}:database/{db}",
+                        f"arn:aws:glue:{region}:{account_id}:table/{db}/*",
+                    ],
+                },
+                {
+                    "Sid": "ReadTableData",
+                    "Effect": "Allow",
+                    "Action": ["s3:ListBucket", "s3:GetObject"],
+                    "Resource": [
+                        f"arn:aws:s3:::{bucket}",
+                        f"arn:aws:s3:::{bucket}/*",
+                    ],
+                    "Condition": {
+                        "StringEquals": {"aws:ResourceAccount": account_id}
+                    },
+                },
+                {
+                    "Sid": "GetLakeFormationDataAccess",
+                    "Effect": "Allow",
+                    "Action": "lakeformation:GetDataAccess",
+                    "Resource": "*",
+                },
+            ],
+        },
+    )
+
+    kb_ingestion_arn = create_or_update_role(
+        kb_ingestion_name,
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "AllowBedrockToAssumeRole",
+                    "Effect": "Allow",
+                    "Principal": {"Service": "bedrock.amazonaws.com"},
+                    "Action": "sts:AssumeRole",
+                    "Condition": {
+                        "StringEquals": {"aws:SourceAccount": account_id},
+                        "ArnEquals": {"aws:SourceArn": kb_arn},
+                    },
+                }
+            ],
+        },
+        "AWS Context Managed KB ingestion role",
+    )
+    put_inline_policy(
+        kb_ingestion_name,
+        "context-kb-ingestion",
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "IngestFromKnowledgeBase",
+                    "Effect": "Allow",
+                    "Action": "context:IngestAgentContext",
+                    "Resource": "*",
+                    "Condition": {
+                        "ArnEquals": {"context:SourceArn": kb_arn},
+                    },
+                },
+                {
+                    "Sid": "SendKnowledgeBaseEntities",
+                    "Effect": "Allow",
+                    "Action": "bedrock:SendKnowledgeBaseEntities",
+                    "Resource": kb_arn,
+                },
+            ],
+        },
+    )
+
+    kb_access_arn = create_or_update_role(
+        kb_access_name,
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "AllowAWSContextToAssumeRole",
+                    "Effect": "Allow",
+                    "Principal": {"Service": "context.amazonaws.com"},
+                    "Action": ["sts:AssumeRole", "sts:SetContext"],
+                    "Condition": {
+                        "StringEquals": {"aws:SourceAccount": account_id},
+                        "ArnLike": {
+                            "aws:SourceArn": f"arn:aws:context:{region}:{account_id}:*"
+                        },
+                    },
+                }
+            ],
+        },
+        "AWS Context Managed KB data access role",
+    )
+    put_inline_policy(
+        kb_access_name,
+        "context-kb-data-access",
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "ReadKnowledgeBase",
+                    "Effect": "Allow",
+                    "Action": [
+                        "bedrock:Retrieve",
+                        "bedrock:GetDocumentContent",
+                        "bedrock:GetKnowledgeBase",
+                    ],
+                    "Resource": kb_arn,
+                }
+            ],
+        },
+    )
+
+    return {
+        "glue_ingestion_role_name": glue_ingestion_name,
+        "glue_ingestion_role_arn": glue_ingestion_arn,
+        "glue_access_role_name": glue_access_name,
+        "glue_access_role_arn": glue_access_arn,
+        "kb_ingestion_role_name": kb_ingestion_name,
+        "kb_ingestion_role_arn": kb_ingestion_arn,
+        "kb_access_role_name": kb_access_name,
+        "kb_access_role_arn": kb_access_arn,
+    }
+
+
+def find_connection_by_name(name: str) -> Optional[Dict[str, Any]]:
+    token = None
+    while True:
+        kwargs: Dict[str, Any] = {"maxResults": 50}
+        if token:
+            kwargs["nextToken"] = token
+        resp = context.list_connections(**kwargs)
+        for item in resp.get("items", []):
+            if item.get("name") == name:
+                return item
+        token = resp.get("nextToken")
+        if not token:
+            return None
+
+
+def find_agent_context_by_name(name: str) -> Optional[Dict[str, Any]]:
+    token = None
+    while True:
+        kwargs: Dict[str, Any] = {"maxResults": 50}
+        if token:
+            kwargs["nextToken"] = token
+        resp = context.list_agent_contexts(**kwargs)
+        for item in resp.get("items", []):
+            if item.get("name") == name:
+                return item
+        token = resp.get("nextToken")
+        if not token:
+            return None
+
+
+def wait_connection_active(connection_id: str, timeout: int = 180) -> Dict[str, Any]:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        conn = context.get_connection(connectionId=connection_id)
+        status = conn.get("status")
+        if status == "ACTIVE":
+            return conn
+        if status == "FAILED":
+            raise RuntimeError(f"Connection {connection_id} FAILED: {conn.get('failure')}")
+        time.sleep(5)
+    raise TimeoutError(f"Connection {connection_id} not ACTIVE within {timeout}s")
+
+
+def wait_agent_context_active(agent_context_id: str, timeout: int = 600) -> Dict[str, Any]:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        ac = context.get_agent_context(agentContextId=agent_context_id)
+        status = ac.get("status")
+        if status == "ACTIVE":
+            return ac
+        if status == "FAILED":
+            raise RuntimeError(f"Agent Context {agent_context_id} FAILED: {ac}")
+        logger.info(f"  Agent Context status={status} …")
+        time.sleep(10)
+    raise TimeoutError(f"Agent Context {agent_context_id} not ACTIVE within {timeout}s")
+
+
+def create_glue_connection(roles: Dict[str, str], bus: Dict[str, str]) -> Dict[str, str]:
+    logger.info("[3/7] Creating Glue Data Catalog connection (businfo)")
+    existing = find_connection_by_name(GLUE_CONNECTION_NAME)
+    if existing:
+        conn = wait_connection_active(existing["id"])
+        logger.info(f"  ✓ Reusing connection: {conn['id']}")
+        return {"connection_id": conn["id"], "connection_arn": conn["arn"]}
+
+    resp = context.create_connection(
+        name=GLUE_CONNECTION_NAME,
+        dataSource={
+            "type": "GLUE_DATA_CATALOG",
+            "location": {"arn": bus["catalog_arn"]},
+        },
+        # Scope to Glue service; mapping pathSegments further limit to businfo DB.
+        scope={
+            "selectors": [
+                {
+                    "path": [
+                        {"level": "glueService", "id": "GLUE"},
+                        {"level": "glueDatabase", "id": bus["glue_database"]},
+                    ]
+                }
+            ]
+        },
+        accessConfig={"iamRole": {"roleArn": roles["glue_access_role_arn"]}},
+        ingestionConfig={"roleArn": roles["glue_ingestion_role_arn"]},
+    )
+    conn = wait_connection_active(resp["id"])
+    logger.info(f"  ✓ Created connection: {conn['id']}")
+    return {"connection_id": conn["id"], "connection_arn": conn["arn"]}
+
+
+def create_kb_connection(roles: Dict[str, str], kb: Dict[str, str]) -> Dict[str, str]:
+    logger.info("[4/7] Creating Bedrock Managed KB connection")
+    existing = find_connection_by_name(KB_CONNECTION_NAME)
+    if existing:
+        conn = wait_connection_active(existing["id"])
+        logger.info(f"  ✓ Reusing connection: {conn['id']}")
+        return {"connection_id": conn["id"], "connection_arn": conn["arn"]}
+
+    resp = context.create_connection(
+        name=KB_CONNECTION_NAME,
+        dataSource={
+            "type": "BEDROCK_KNOWLEDGE_BASE",
+            "location": {"arn": kb["knowledge_base_arn"]},
+        },
+        accessConfig={"iamRole": {"roleArn": roles["kb_access_role_arn"]}},
+        ingestionConfig={"roleArn": roles["kb_ingestion_role_arn"]},
+    )
+    conn = wait_connection_active(resp["id"])
+    logger.info(f"  ✓ Created connection: {conn['id']}")
+    return {"connection_id": conn["id"], "connection_arn": conn["arn"]}
+
+
+def create_agent_context(
+    glue_conn: Dict[str, str],
+    kb_conn: Dict[str, str],
+    bus: Dict[str, str],
+) -> Dict[str, str]:
+    logger.info("[5/7] Creating Agent Context")
+    existing = find_agent_context_by_name(AGENT_CONTEXT_NAME)
+    if existing:
+        ac = wait_agent_context_active(existing["id"])
+        logger.info(f"  ✓ Reusing Agent Context: {ac['id']}")
+        return {"agent_context_id": ac["id"], "agent_context_arn": ac["arn"]}
+
+    resp = context.create_agent_context(
+        name=AGENT_CONTEXT_NAME,
+        description=(
+            "Agent Context for rag-managed-kb documents + businfo Glue analytics data"
+        ),
+        connectionMappings=[
+            {
+                "connectionId": glue_conn["connection_id"],
+                "ontologyMappings": [{"ontologyId": DATA_ONTOLOGY_ARN}],
+                "pathSegments": [
+                    {"level": "glueDatabase", "id": bus["glue_database"]},
+                ],
+            },
+            {
+                "connectionId": kb_conn["connection_id"],
+                "ontologyMappings": [
+                    {"ontologyId": ENTERPRISE_ONTOLOGY_ARN},
+                    {"ontologyId": BUSINESS_PROCESS_ONTOLOGY_ARN},
+                ],
+            },
+        ],
+    )
+    ac = wait_agent_context_active(resp["id"])
+    logger.info(f"  ✓ Agent Context ACTIVE: {ac['id']}")
+    return {"agent_context_id": ac["id"], "agent_context_arn": ac["arn"]}
+
+
+def smoke_test(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Search graph + ExecuteSql against businfo_parquet + AgenticRetrieve (KB)."""
+    logger.info("[6/7] Running smoke tests")
+    agent_context_id = cfg["agent_context_id"]
+    glue_connection_id = cfg["glue_connection_id"]
+    table_arn = cfg["glue_query_table_arn"]
+    results: Dict[str, Any] = {}
+
+    # 1) SearchAgentContext (graph may still be ingesting shortly after create)
+    search = context.search_agent_context(
+        agentContextId=agent_context_id,
+        query="businfo bus arrival schedule",
+        searchType="AUTO",
+        maxResults=5,
+    )
+    items = search.get("items", [])
+    results["search_count"] = len(items)
+    results["search_top"] = [
+        {
+            "nodeId": i.get("nodeId"),
+            "score": i.get("score"),
+            "summary": (i.get("summary") or "")[:160],
+        }
+        for i in items[:3]
+    ]
+    logger.info(f"  ✓ SearchAgentContext → {len(items)} hits")
+
+    # 2) ExecuteSql on Parquet query table
+    sql = f'SELECT COUNT(*) AS "cnt" FROM "{table_arn}"'
+    sql_resp = context.execute_sql(
+        agentContextId=agent_context_id,
+        connectionId=glue_connection_id,
+        query={
+            "sql": {
+                "statement": sql,
+                "tables": [{"glueTableArn": table_arn}],
+            }
+        },
+    )
+    rows = sql_resp.get("rows", [])
+    results["sql_table"] = cfg.get("glue_query_table", GLUE_QUERY_TABLE)
+    results["sql_columns"] = [c.get("name") for c in sql_resp.get("columnMetadata", [])]
+    results["sql_rows"] = rows
+    logger.info(f"  ✓ ExecuteSql COUNT(*) on {results['sql_table']} → {rows}")
+
+    sample = context.execute_sql(
+        agentContextId=agent_context_id,
+        connectionId=glue_connection_id,
+        query={
+            "sql": {
+                "statement": (
+                    f'SELECT "routeid", "plateno", "predicttime" '
+                    f'FROM "{table_arn}" LIMIT 3'
+                ),
+                "tables": [{"glueTableArn": table_arn}],
+            }
+        },
+    )
+    results["sql_sample_rows"] = sample.get("rows", [])
+    logger.info(f"  ✓ ExecuteSql sample → {results['sql_sample_rows']}")
+
+    # 3) AgenticRetrieve against Managed KB content
+    try:
+        ar = context.agentic_retrieve(
+            agentContextId=agent_context_id,
+            messages=[
+                {
+                    "role": "USER",
+                    "content": (
+                        "지식베이스에 있는 문서 중 보험 또는 정책 관련 내용을 "
+                        "한 문장으로 요약해 주세요."
+                    ),
+                }
+            ],
+        )
+        preview = json.dumps(ar, default=str)[:800]
+        results["agentic_retrieve_preview"] = preview
+        results["agentic_retrieve_docs"] = len(ar.get("retrievedContext") or [])
+        logger.info(
+            f"  ✓ AgenticRetrieve → {results['agentic_retrieve_docs']} retrieved docs"
+        )
+    except ClientError as e:
+        results["agentic_retrieve_error"] = str(e)
+        logger.warning(f"  AgenticRetrieve skipped/failed: {e}")
+
+    return results
+
+
+def main() -> None:
+    logger.info("=" * 60)
+    logger.info("AWS Context installer")
+    logger.info(f"Account={account_id} Region={region}")
+    logger.info("=" * 60)
+
+    kb = resolve_knowledge_base()
+    bus = resolve_businfo()
+    logger.info(f"  KB: {kb['knowledge_base_id']} ({kb['knowledge_base_name']})")
+    logger.info(f"  Glue: {bus['glue_database']}.{bus['glue_table']} @ {bus['s3_location']}")
+
+    discovery_mode = ensure_catalog_discovery()
+    roles = create_iam_roles(kb["knowledge_base_arn"], bus)
+    query_table = ensure_businfo_parquet_table(bus)
+    glue_conn = create_glue_connection(roles, bus)
+    kb_conn = create_kb_connection(roles, kb)
+    agent_ctx = create_agent_context(glue_conn, kb_conn, bus)
+
+    cfg: Dict[str, Any] = {
+        "projectName": project_name,
+        "accountId": account_id,
+        "region": region,
+        "deploymentStatus": "installed",
+        "catalogDiscoveryMode": discovery_mode,
+        "agent_context_id": agent_ctx["agent_context_id"],
+        "agent_context_arn": agent_ctx["agent_context_arn"],
+        "agent_context_name": AGENT_CONTEXT_NAME,
+        "glue_connection_id": glue_conn["connection_id"],
+        "glue_connection_arn": glue_conn["connection_arn"],
+        "glue_connection_name": GLUE_CONNECTION_NAME,
+        "kb_connection_id": kb_conn["connection_id"],
+        "kb_connection_arn": kb_conn["connection_arn"],
+        "kb_connection_name": KB_CONNECTION_NAME,
+        "knowledge_base_id": kb["knowledge_base_id"],
+        "knowledge_base_arn": kb["knowledge_base_arn"],
+        "knowledge_base_name": kb["knowledge_base_name"],
+        "data_source_id": kb.get("data_source_id", ""),
+        "glue_database": bus["glue_database"],
+        "glue_table": bus["glue_table"],
+        "glue_table_arn": bus["glue_table_arn"],
+        "glue_query_table": query_table["glue_query_table"],
+        "glue_query_table_arn": query_table["glue_query_table_arn"],
+        "glue_query_s3_location": query_table["glue_query_s3_location"],
+        "businfo_s3_bucket": bus["s3_bucket"],
+        "businfo_s3_location": bus["s3_location"],
+        "catalog_arn": bus["catalog_arn"],
+        **roles,
+        "ontologies": {
+            "glue": DATA_ONTOLOGY_ARN,
+            "kb": [ENTERPRISE_ONTOLOGY_ARN, BUSINESS_PROCESS_ONTOLOGY_ARN],
+        },
+    }
+
+    logger.info("[7/7] Persisting config + smoke test")
+    save_config(cfg)
+
+    try:
+        test_results = smoke_test(cfg)
+        cfg["smokeTest"] = test_results
+        save_config(cfg)
+        logger.info("✓ Installation + smoke test complete")
+    except Exception as e:
+        cfg["smokeTestError"] = str(e)
+        save_config(cfg)
+        logger.error(f"Smoke test failed: {e}")
+        raise
+
+    print("\nSummary")
+    print(f"  Agent Context : {cfg['agent_context_id']}")
+    print(f"  Glue conn     : {cfg['glue_connection_id']} → {cfg['glue_database']}")
+    print(f"  KB conn       : {cfg['kb_connection_id']} → {cfg['knowledge_base_id']}")
+    print(f"  Config        : {CONFIG_PATH}")
+
+
+if __name__ == "__main__":
+    main()
