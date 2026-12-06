@@ -36,12 +36,12 @@ python3 installer.py    # Agent Context + Connections + IAM + businfo_parquet
 cd aws-context
 pip3 install -r requirements.txt
 ./run_local.sh
-# Open http://localhost:8502
+# Open http://localhost:8501
 ```
 
 | 경로 | 설명 | 포트 |
 |------|------|------|
-| `application/` | 정식 Agent UI (tasks / SSE chat / MCP / skills) | **8502** |
+| `application/` | 정식 Agent UI (tasks / SSE chat / MCP / skills) | **8501** |
 | `test_app/` | 초기 콘솔 UI (Search/SQL/Retrieve 직접 호출) | 8503 (`test_app/run_local.sh`) |
 
 기본 MCP는 **`search-context`**(Skills over MCP)입니다. Config 드로어에서 추가 MCP를 고를 수 있습니다.

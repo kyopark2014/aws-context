@@ -6,7 +6,7 @@
 정식 Agent UI는 `../application` (`rag-managed-kb`와 동일 스택)을 사용하세요.
 
 ```bash
-# 정식 UI (권장) — http://localhost:8502
+# 정식 UI (권장) — http://localhost:8501
 cd .. && ./run_local.sh
 
 # 이 콘솔 — http://localhost:8503

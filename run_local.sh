@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Local build + run: frontend (npm) then FastAPI (uvicorn) on :8502
+# Local build + run: frontend (npm) then FastAPI (uvicorn) on :8501
 # Legacy console UI lives in test_app/ (see test_app/run_local.sh).
 set -euo pipefail
 
+# Cursor/agent shells often inject local HTTP(S)/SOCKS proxies that break
+# outbound DNS to the LLM gateway (nodename nor servname / ConnectError).
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy \
+  SOCKS_PROXY SOCKS5_PROXY socks_proxy socks5_proxy \
+  GIT_HTTP_PROXY GIT_HTTPS_PROXY || true
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PORT=8502
+PORT=8501
 
 cd "$ROOT"
 

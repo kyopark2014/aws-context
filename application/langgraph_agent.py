@@ -24,7 +24,13 @@ from langgraph.graph import START, END, StateGraph
 from typing_extensions import Annotated, TypedDict
 from langgraph.graph.message import add_messages
 from langchain_core.prompts import MessagesPlaceholder, ChatPromptTemplate
-from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, AIMessageChunk
+from langchain_core.messages import (
+    HumanMessage,
+    AIMessage,
+    ToolMessage,
+    AIMessageChunk,
+    SystemMessage,
+)
 from langchain_core.messages.base import BaseMessage, BaseMessageChunk
 from langchain.mcp import MCPAdapter
 from pytz import timezone
@@ -888,15 +894,14 @@ async def call_model(state: State, config):
         if chat.uses_adaptive_thinking():
             messages = chat.sanitize_messages_for_bedrock(messages)
 
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", system),
-            MessagesPlaceholder(variable_name="messages"),
-        ])
-        chain = prompt | model
+        # Prefer SystemMessage + model.astream over ChatPromptTemplate: skill
+        # prompts contain literal {SKILL_DIR}/{user_id} which would be treated
+        # as template variables and raise KeyError (→ "답변을 찾지 못하였습니다").
+        model_messages = [SystemMessage(content=system or ""), *messages]
 
         # Stream tokens/chunks to the graph via astream (use with stream_mode="messages")
         accumulated: AIMessageChunk | None = None
-        async for chunk in chain.astream({"messages": messages}):
+        async for chunk in model.astream(model_messages):
             if accumulated is None:
                 accumulated = chunk
             else:
