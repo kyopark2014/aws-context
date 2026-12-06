@@ -16,22 +16,29 @@ from botocore.config import Config
 logger = logging.getLogger("search-context.client")
 
 _ROOT = Path(__file__).resolve().parent
-# Prefer project config.json; allow override via env.
-_DEFAULT_CONFIG = _ROOT.parent.parent / "config.json"
+# Local MCP / Docker image → parent aws-context project config.
+_DEFAULT_CANDIDATES = (
+    _ROOT / "config.json",
+    _ROOT.parent.parent / "config.json",
+)
 
 
 def config_path() -> Path:
     env = os.environ.get("AWS_CONTEXT_CONFIG")
     if env:
         return Path(env)
-    return _DEFAULT_CONFIG
+    for candidate in _DEFAULT_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    return _DEFAULT_CANDIDATES[-1]
 
 
 def load_config() -> dict[str, Any]:
     path = config_path()
     if not path.is_file():
         raise FileNotFoundError(
-            f"config.json not found at {path}. Run aws-context/installer.py first "
+            f"config.json not found at {path}. Run aws-context/installer.py "
+            "(Agent Context) then MCP/search-context/installer.py, "
             "or set AWS_CONTEXT_CONFIG."
         )
     with path.open(encoding="utf-8") as f:

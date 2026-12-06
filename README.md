@@ -26,8 +26,11 @@
 
 ```bash
 cd aws-context
-python3 installer.py    # Agent Context + Connections + IAM + businfo_parquet
-# python3 uninstaller.py --yes   # 삭제 (KB/원본 businfo는 유지)
+python3 installer.py                 # Agent Context + search-context MCP Runtime
+# python3 installer.py --search-context-only   # MCP만 재배포
+# python3 installer.py --skip-search-context   # Agent Context만
+# python3 uninstaller.py --yes                 # MCP + Agent Context 삭제 (KB/원본 businfo 유지)
+# python3 uninstaller.py --search-context-only --yes
 ```
 
 ### 2. Agent UI (`rag-managed-kb`와 동일 스택)
@@ -48,17 +51,25 @@ pip3 install -r requirements.txt
 
 ### 3. search-context MCP (Skills over MCP)
 
-`ob-note/MCP/use-vault`과 동일한 SEP-2640 패턴입니다.
+`ob-note/MCP/use-vault`과 동일한 SEP-2640 + AgentCore Runtime installer 패턴입니다.
+
+```bash
+cd aws-context/MCP/search-context
+python3 installer.py            # IAM → Docker/ECR → AgentCore Runtime
+# python3 uninstaller.py --yes  # Runtime/ECR/IAM만 삭제 (Agent Context 유지)
+```
 
 ```
 MCP/search-context/
+├── installer.py / uninstaller.py  # AgentCore Runtime 배포·삭제
+├── Dockerfile
 ├── mcp_server_search_context.py   # tools + extensions=[skills]
 ├── context_skills.py              # skills/list · skills/get
 ├── context_client.py              # boto3 Context API
 └── skills/search-context/SKILL.md
 ```
 
-`application/mcp_config.py`가 stdio로 등록하고, LangGraph 에이전트가 MCP 도구 + `skill://search-context`를 사용합니다.
+`application/mcp_config.py`는 Runtime URL(`search_context_mcp_url`)이 있으면 streamable HTTP(SigV4), 없으면 로컬 stdio로 등록합니다.
 
 > `businfo` 원본(JSON + `YYYY/MM/DD/HH` 파티션)은 Context ExecuteSql이 거절할 수 있어, installer가 Athena CTAS로 `businfo_parquet` 스냅샷을 만듭니다.
 

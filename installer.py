@@ -7,14 +7,18 @@ Creates:
   2) Bedrock Managed Knowledge Base connection from rag-managed-kb
   3) Agent Context that maps both connections
   4) IAM ingestion / data-access roles
+  5) search-context MCP AgentCore Runtime via ``MCP/search-context/installer.py``
 
 Does NOT create the Managed KB or businfo Glue/S3 pipeline — those must already exist.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -764,7 +768,26 @@ def smoke_test(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return results
 
 
-def main() -> None:
+def deploy_search_context_mcp() -> int:
+    """Deploy / update search-context MCP via ``MCP/search-context/installer.py``."""
+    installer = ROOT / "MCP" / "search-context" / "installer.py"
+    logger.info(
+        "[search-context] Deploy MCP/search-context AgentCore Runtime (%s)",
+        installer,
+    )
+    if not installer.is_file():
+        logger.error("Missing %s", installer)
+        return 1
+    result = subprocess.run(
+        [sys.executable, str(installer)],
+        cwd=str(installer.parent),
+        check=False,
+    )
+    return int(result.returncode)
+
+
+def install_agent_context_stack() -> Dict[str, Any]:
+    """Create Agent Context + connections + IAM + smoke test; return config."""
     logger.info("=" * 60)
     logger.info("AWS Context installer")
     logger.info(f"Account={account_id} Region={region}")
@@ -773,7 +796,9 @@ def main() -> None:
     kb = resolve_knowledge_base()
     bus = resolve_businfo()
     logger.info(f"  KB: {kb['knowledge_base_id']} ({kb['knowledge_base_name']})")
-    logger.info(f"  Glue: {bus['glue_database']}.{bus['glue_table']} @ {bus['s3_location']}")
+    logger.info(
+        f"  Glue: {bus['glue_database']}.{bus['glue_table']} @ {bus['s3_location']}"
+    )
 
     discovery_mode = ensure_catalog_discovery()
     roles = create_iam_roles(kb["knowledge_base_arn"], bus)
@@ -817,7 +842,13 @@ def main() -> None:
         },
     }
 
-    logger.info("[7/7] Persisting config + smoke test")
+    # Preserve already-synced MCP keys if reinstalling Agent Context only.
+    existing = load_json(CONFIG_PATH)
+    for key, value in existing.items():
+        if key.startswith("search_context_mcp_") and key not in cfg:
+            cfg[key] = value
+
+    logger.info("[7/8] Persisting config + smoke test")
     save_config(cfg)
 
     try:
@@ -836,7 +867,53 @@ def main() -> None:
     print(f"  Glue conn     : {cfg['glue_connection_id']} → {cfg['glue_database']}")
     print(f"  KB conn       : {cfg['kb_connection_id']} → {cfg['knowledge_base_id']}")
     print(f"  Config        : {CONFIG_PATH}")
+    return cfg
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Deploy AWS Context (Agent Context + connections) and "
+            "search-context MCP AgentCore Runtime"
+        )
+    )
+    parser.add_argument(
+        "--skip-search-context",
+        action="store_true",
+        help="Skip search-context MCP AgentCore Runtime deploy (Agent Context only).",
+    )
+    parser.add_argument(
+        "--search-context-only",
+        action="store_true",
+        help="Deploy only the search-context MCP runtime (MCP/search-context/installer.py).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.search_context_only:
+        return deploy_search_context_mcp()
+
+    install_agent_context_stack()
+
+    if args.skip_search_context:
+        logger.info("Skipping search-context MCP deploy (--skip-search-context)")
+        return 0
+
+    logger.info("[8/8] Deploying search-context MCP AgentCore Runtime")
+    rc = deploy_search_context_mcp()
+    if rc != 0:
+        logger.error(
+            "search-context MCP deploy failed (exit %s); "
+            "retry: python installer.py --search-context-only",
+            rc,
+        )
+        return rc
+
+    cfg = load_json(CONFIG_PATH)
+    print("\nsearch-context MCP")
+    print(f"  Runtime ARN : {cfg.get('search_context_mcp_runtime_arn')}")
+    print(f"  MCP URL     : {cfg.get('search_context_mcp_url')}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

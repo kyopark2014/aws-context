@@ -2,7 +2,10 @@
 """
 AWS Context uninstaller.
 
-Deletes project-owned Agent Context, Connections, and IAM roles.
+Deletes:
+  1) search-context MCP AgentCore Runtime via ``MCP/search-context/uninstaller.py``
+  2) project-owned Agent Context, Connections, and IAM roles
+
 Does NOT delete:
   - rag-managed-kb Managed Knowledge Base / S3 / CloudFront
   - analytics-for-bus-schedule Glue database, S3, or collection pipeline
@@ -14,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -312,18 +316,54 @@ def delete_query_table(cfg: Dict[str, Any]) -> bool:
     return removed
 
 
+def uninstall_search_context_mcp(*, yes: bool = False) -> int:
+    """Remove search-context MCP runtime/ECR/role via MCP uninstaller."""
+    script = ROOT / "MCP" / "search-context" / "uninstaller.py"
+    logger.info(
+        "[search-context] Uninstall MCP/search-context AgentCore Runtime (%s)",
+        script,
+    )
+    if not script.is_file():
+        logger.error("Missing %s", script)
+        return 1
+    cmd = [sys.executable, str(script)]
+    if yes:
+        cmd.append("--yes")
+    result = subprocess.run(cmd, cwd=str(script.parent), check=False)
+    return int(result.returncode)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Uninstall AWS Context resources")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Uninstall AWS Context resources and search-context MCP AgentCore Runtime"
+        )
+    )
     parser.add_argument(
         "--yes",
         "-y",
         action="store_true",
         help="Skip confirmation prompt",
     )
+    parser.add_argument(
+        "--search-context-only",
+        action="store_true",
+        help="Delete only the search-context MCP runtime (MCP/search-context/uninstaller.py).",
+    )
+    parser.add_argument(
+        "--skip-search-context",
+        action="store_true",
+        help="Skip search-context MCP cleanup (Agent Context stack only).",
+    )
     args = parser.parse_args()
+
+    if args.search_context_only:
+        return uninstall_search_context_mcp(yes=args.yes)
 
     cfg = load_config()
     print("Will delete:")
+    if not args.skip_search_context:
+        print("  - search-context MCP AgentCore Runtime / ECR / IAM role")
     print(f"  - Agent Context '{AGENT_CONTEXT_NAME}'")
     print(f"  - Connections '{GLUE_CONNECTION_NAME}', '{KB_CONNECTION_NAME}'")
     print(f"  - IAM roles: {', '.join(ROLE_NAMES)}")
@@ -343,18 +383,33 @@ def main() -> int:
     logger.info(f"AWS Context uninstaller (account={account_id}, region={region})")
     logger.info("=" * 60)
 
-    summary = {
+    summary: Dict[str, Any] = {
+        "searchContextMcp": None,
         "agentContext": False,
         "connections": [],
         "iamRoles": [],
         "queryTable": False,
     }
 
+    # MCP first — it depends on Agent Context ARNs in config for policy cleanup.
+    if not args.skip_search_context:
+        rc = uninstall_search_context_mcp(yes=True)
+        summary["searchContextMcp"] = rc
+        if rc != 0:
+            logger.warning(
+                "search-context MCP uninstall returned %s; continuing with stack cleanup",
+                rc,
+            )
+        cfg = load_config()
+    else:
+        logger.info("Skipping search-context MCP uninstall (--skip-search-context)")
+
     summary["agentContext"] = delete_agent_context(cfg)
     summary["connections"] = delete_connections(cfg)
     summary["iamRoles"] = delete_iam_roles(cfg)
     summary["queryTable"] = delete_query_table(cfg)
 
+    cfg = load_config()
     cfg.update(
         {
             "deploymentStatus": "uninstalled",
@@ -373,6 +428,9 @@ def main() -> int:
         "smokeTestError",
     ):
         cfg.pop(key, None)
+    for key in list(cfg.keys()):
+        if key.startswith("search_context_mcp_"):
+            cfg.pop(key, None)
 
     save_config(cfg)
     logger.info("✓ Uninstall complete")
