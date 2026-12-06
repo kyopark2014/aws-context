@@ -3,7 +3,7 @@
 ## 목차
 
 - [개요](#개요)
-- [설치 및 테스트 UI](#설치-및-테스트-ui)
+- [설치 및 테스트 UI](#설치-및-테스트-ui) — [Managed KB OCR 한계](#4-managed-kb-한국어-ocr-한계-중요)
 - [해결하는 문제](#해결하는-문제)
 - [핵심 개념 및 구성 요소](#핵심-개념-및-구성-요소)
 - [에이전트가 활용하는 4가지 방법](#에이전트가-활용하는-4가지-방법)
@@ -61,6 +61,19 @@ MCP/search-context/
 `application/mcp_config.py`가 stdio로 등록하고, LangGraph 에이전트가 MCP 도구 + `skill://search-context`를 사용합니다.
 
 > `businfo` 원본(JSON + `YYYY/MM/DD/HH` 파티션)은 Context ExecuteSql이 거절할 수 있어, installer가 Athena CTAS로 `businfo_parquet` 스냅샷을 만듭니다.
+
+### 4. Managed KB 한국어 OCR 한계 (중요)
+
+연결된 `rag-managed-kb`는 Smart Parsing을 쓰며, **스캔·이미지 PDF의 한국어 OCR/추출 품질 문제는 Context 연결로 해결되지 않습니다.**
+
+| 관측 | 설명 |
+|------|------|
+| 청크 동일 | `AgenticRetrieve`와 Bedrock `Retrieve`는 같은 KB 청크를 봄 |
+| 보험 PDF | 이미지 분석 래퍼에 제목·기간 키포인트가 남아 Context 답이 괜찮아 보일 수 있음 |
+| 보일러 `error_code.pdf` | OCR 전면 깨짐 → Context도 원인·조치 확인 불가 |
+| Glue SQL | `businfo_parquet` COUNT 등은 구조화 데이터라 OCR과 무관 |
+
+상세·재현 예시는 [`rag-managed-kb` README — Smart Parsing 한계 / Bedrock vs Context](../rag-managed-kb/README.md#bedrock-retrieve-vs-aws-context-agenticretrieve)를 참고하세요.
 
 ## 개요
 
