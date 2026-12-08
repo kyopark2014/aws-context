@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 
 import context_client as ctx
 from context_skills import skills
@@ -168,24 +169,42 @@ def context_agentic_retrieve(
     """
     High-level natural-language retrieval (AgenticRetrieve).
 
-    Searches the graph and Managed KB, returns an answer plus retrievedContext
-    citations. Use for open questions that need documents and/or structured facts.
+    Searches the graph and Managed KB. Tool result JSON leads with
+    citations + retrievedContext (for UI), then answer.
 
     message: user question in Korean or English
     session_id: optional session continuity id
-    return: JSON {answer, citations, retrievedContext}
+    return: JSON {citationCount, retrievedCount, citations, retrievedContext, answer}
     """
     try:
         if not (message or "").strip():
             raise ValueError("message is required")
-        logger.info("context_agentic_retrieve bytes=%s", len(message))
-        return _ok(
-            ctx.agentic_retrieve(
-                message.strip(),
-                session_id=(session_id or "").strip() or None,
-            )
+        msg = message.strip()
+        preview = (msg[:80] + "…") if len(msg) > 80 else msg
+        logger.info(
+            "context_agentic_retrieve start chars=%s session=%s message=%r",
+            len(msg),
+            bool((session_id or "").strip()),
+            preview,
         )
+        t0 = time.monotonic()
+        payload = ctx.agentic_retrieve(
+            msg,
+            session_id=(session_id or "").strip() or None,
+        )
+        body = _ok(payload)
+        logger.info(
+            "context_agentic_retrieve done elapsed=%.1fs citations=%s retrieved=%s "
+            "answer_chars=%s result_bytes=%s",
+            time.monotonic() - t0,
+            payload.get("citationCount"),
+            payload.get("retrievedCount"),
+            len(payload.get("answer") or ""),
+            len(body),
+        )
+        return body
     except Exception as e:
+        logger.exception("context_agentic_retrieve failed: %s", e)
         return _err(e)
 
 

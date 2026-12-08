@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -176,6 +177,34 @@ def execute_sql(
     }
 
 
+def _slim_retrieved_context(items: list[Any]) -> list[dict[str, Any]]:
+    """Flatten retrievedContext for tool-result UI (citations / text first)."""
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content") or {}
+        text = ""
+        mime = None
+        if isinstance(content, dict):
+            text = content.get("text") or ""
+            mime = content.get("mimeType")
+        elif isinstance(content, str):
+            text = content
+        entry: dict[str, Any] = {
+            "documentId": item.get("documentId"),
+            "entityType": item.get("entityType"),
+            "text": text,
+        }
+        if mime:
+            entry["mimeType"] = mime
+        for key in ("score", "title", "source", "location"):
+            if item.get(key) is not None:
+                entry[key] = item[key]
+        out.append(entry)
+    return out
+
+
 def agentic_retrieve(message: str, *, session_id: str | None = None) -> dict[str, Any]:
     cfg = load_config()
     client = context_client(cfg.get("region"))
@@ -185,18 +214,56 @@ def agentic_retrieve(message: str, *, session_id: str | None = None) -> dict[str
     }
     if session_id:
         kwargs["sessionId"] = session_id
-    resp = client.agentic_retrieve(**kwargs)
-    retrieved = _jsonable(resp.get("retrievedContext") or [])
-    for item in retrieved:
-        content = item.get("content") or {}
-        if isinstance(content, dict) and "text" in content:
-            item["text"] = content.get("text")
-    return {
+
+    preview = (message[:80] + "…") if len(message) > 80 else message
+    logger.info(
+        "agentic_retrieve start agentContextId=%s session=%s message=%r",
+        cfg.get("agent_context_id"),
+        bool(session_id),
+        preview,
+    )
+    t0 = time.monotonic()
+    try:
+        resp = client.agentic_retrieve(**kwargs)
+    except Exception:
+        logger.exception(
+            "agentic_retrieve API failed after %.1fs message=%r",
+            time.monotonic() - t0,
+            preview,
+        )
+        raise
+
+    citations = _jsonable(resp.get("citations") or [])
+    retrieved = _slim_retrieved_context(_jsonable(resp.get("retrievedContext") or []))
+    answer = resp.get("answer") or ""
+    # citations / retrievedContext first so Agent UI stream truncation still shows them.
+    out = {
         "ok": True,
-        "answer": resp.get("answer") or "",
-        "citations": _jsonable(resp.get("citations") or []),
+        "citationCount": len(citations),
+        "retrievedCount": len(retrieved),
+        "citations": citations,
         "retrievedContext": retrieved,
+        "answer": answer,
     }
+    payload_bytes = len(to_json(out))
+    doc_ids = sorted(
+        {
+            str(d.get("documentId"))
+            for d in retrieved
+            if isinstance(d, dict) and d.get("documentId")
+        }
+    )
+    logger.info(
+        "agentic_retrieve done elapsed=%.1fs citations=%s retrieved=%s "
+        "answer_chars=%s payload_bytes=%s docs=%s",
+        time.monotonic() - t0,
+        len(citations),
+        len(retrieved),
+        len(answer),
+        payload_bytes,
+        doc_ids[:5],
+    )
+    return out
 
 
 def status() -> dict[str, Any]:

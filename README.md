@@ -18,14 +18,15 @@
 6. [핵심 개념 및 구성 요소](#핵심-개념-및-구성-요소)
 7. [에이전트가 활용하는 4가지 방법](#에이전트가-활용하는-4가지-방법)
 8. [AWS Context 레이어 아키텍처](#aws-context-레이어-아키텍처)
-9. [설치 및 테스트 UI](#설치-및-테스트-ui) — [Managed KB OCR 한계](#4-managed-kb-한국어-ocr-한계-중요)
-10. [대표 사용 사례](#대표-사용-사례)
-11. [대상 사용자](#대상-사용자)
-12. [관련 AWS 서비스](#관련-aws-서비스)
-13. [코드 예제 — 데이터 넣기](#코드-예제--데이터-넣기)
-14. [코드 예제 — 검색하기](#코드-예제--검색하기)
-15. [API 선택 가이드](#api-선택-가이드)
-16. [참고 자료](#참고-자료)
+9. [권한 제어와 신원 기반 접근 제한](#권한-제어와-신원-기반-접근-제한)
+10. [설치 및 테스트 UI](#설치-및-테스트-ui) — [Managed KB OCR 한계](#4-managed-kb-한국어-ocr-한계-중요)
+11. [대표 사용 사례](#대표-사용-사례)
+12. [대상 사용자](#대상-사용자)
+13. [관련 AWS 서비스](#관련-aws-서비스)
+14. [코드 예제 — 데이터 넣기](#코드-예제--데이터-넣기)
+15. [코드 예제 — 검색하기](#코드-예제--검색하기)
+16. [API 선택 가이드](#api-선택-가이드)
+17. [참고 자료](#참고-자료)
 
 ## 시스템 아키텍처
 
@@ -215,6 +216,181 @@ AWS Context는 MCP 도구 + API로 노출되어 Bedrock AgentCore, AWS Quick, St
 ```
 
 데이터를 이동시키지 않고 메타데이터·문서만 인덱싱하며, 실제 데이터가 필요하면 원본 소스에 직접 쿼리합니다. 메타데이터는 **Apache Iceberg** 포맷으로 Amazon S3 Tables에 공개되어 Athena, Redshift, Spark 등으로도 직접 쿼리할 수 있습니다.
+
+## 권한 제어와 신원 기반 접근 제한
+
+AWS Context는 데이터를 Agent Context 안으로 복사해 자체 ACL을 두지 않습니다. **호출 시점의 신원**과 **원본 소스 권한**(Lake Formation / Managed KB 문서 ACL)으로 조회 결과를 스코핑합니다. “Context API를 호출할 수 있는가”와 “그 사용자가 원본 데이터를 볼 수 있는가”는 **별개 레이어**입니다.
+
+공식 문서: [Governing access](https://docs.aws.amazon.com/context/latest/userguide/governing-access.html) · [User-level access with TIP](https://docs.aws.amazon.com/context/latest/userguide/identity-user-level-access.html) · [Pass user identity](https://docs.aws.amazon.com/context/latest/userguide/pass-user-identity-through-to-context.html)
+
+### 1. 두 가지 거버넌스 (혼동 주의)
+
+| 제어 | 하는 일 | 하지 않는 일 |
+|------|---------|--------------|
+| **IAM** (및 Agent Context 리소스 정책) | 사람·에이전트가 Context에 **도달**할 수 있는지, 어떤 API(`Search` / `ExecuteSql` 등)를 쓸 수 있는지 | 그래프에 무엇이 들어가는지 |
+| **Curation Policy** | 그래프 **변경**을 자동 적용 / 리뷰 / 폐기로 심사 | 누가 조회할 수 있는지 |
+
+관리자가 IAM으로 Context 접근을 줘도 curation 권한이 생기지는 않고, 반대로 curation 리뷰만으로 데이터 조회 권한이 생기지도 않습니다.
+
+### 2. 조회 시 권한 평가 흐름
+
+```
+호출자 자격증명 (IAM 세션 ± TIP 사용자 신원)
+        │
+        ▼
+① Agent Context API 인가
+   context:SearchAgentContext / Traverse / AgenticRetrieve / ExecuteSql …
+        │
+        ▼
+② Connection data access role assume
+   context.amazonaws.com → sts:AssumeRole (+ sts:SetContext 로 사용자 신원 부착)
+        │
+        ▼
+③ 소스별 필터
+   Glue  → Lake Formation (사용자/그룹 또는 role 권한)
+   KB    → 문서 ACL (이메일 매칭) / ACL 미수집 문서는 “공개”
+```
+
+요청을 서명하는 주체에게 해당 Context ARN에 대한 IAM 액션이 있어야 하고([Retrieving context](https://docs.aws.amazon.com/context/latest/userguide/retrieving-context.html)), Quick·AgentCore 등이 **사용자를 대신해** 호출할 때 TIP로 사용자 신원이 실리면 Context가 그 신원을 connection까지 전파합니다.
+
+### 3. Connection 유형별 사용자 제한
+
+| Connection | 신원 요구 | 접근 제한 |
+|------------|-----------|-----------|
+| **AWS Glue Data Catalog** | IAM Identity Center 또는 IAM federation 사용자 | **Lake Formation**이 사용자·그룹에 부여한 DB/테이블/컬럼·행 권한 |
+| **Bedrock Managed Knowledge Base** | **이메일** (IdC primary email, 또는 federation Subject / `email` claim). Subject type은 `user` | 인제스트 시 crawl된 **문서 ACL**. ACL을 안 모은 문서는 Context를 호출할 수 있는 전원에게 공개 |
+| **Databricks / Snowflake** | 사용자 신원 + 카탈로그 로그인 | 카탈로그 쪽 계정 권한 |
+
+Trusted identity source: Agent Context와 **같은 계정의** IdC identity store / IAM IdP는 기본 신뢰. **다른 계정**이면 `CreateAgentContext` / `UpdateAgentContext`의 `trustedIdentitySources`에 ARN을 등록합니다.
+
+### 4. Data access role vs caller credentials
+
+Glue(및 동등) connection을 만들 때 읽기 방식을 고릅니다 ([Glue Data Catalog source](https://docs.aws.amazon.com/context/latest/userguide/glue-data-catalog-source.html)).
+
+| 방식 | 설정 | 동작 |
+|------|------|------|
+| **Caller credentials** | `accessConfig` 생략 | 호출자 본인 IAM + Lake Formation으로 읽음 → 사용자별 제한에 유리 |
+| **Data access role** | `accessConfig.iamRole.roleArn` | Context가 그 role로 모든 호출을 읽음. Quick 연동 시 권장. **생성 후 role 추가는 불가**(삭제 후 재생성) |
+
+사용자 신원을 role 세션에 붙이려면 trust에 `sts:AssumeRole`과 함께 **`sts:SetContext`**가 필요합니다(레거시 TIP 등). 신원 부착이 실패해도 API가 항상 에러를 내지 않습니다.
+
+- Glue: `AgenticRetrieve`는 소스 스킵, `ExecuteSql`은 **role의** Lake Formation 권한으로 실행
+- KB: ACL이 없는(공개) 문서만 반환되는 등 **조용히 축소**
+
+문서 권고: data access role에는 **모든 호출자가 봐도 되는 데이터만** 부여하고, Lake Formation의 `IAMAllowedPrincipals` 광역 권한은 사용자별 통제 전에 축소하세요.
+
+### 5. Managed KB ACL을 켜려면
+
+[Managed KB ACLs](https://docs.aws.amazon.com/context/latest/userguide/mkb-acls.html) · [Document ACLs](https://docs.aws.amazon.com/context/latest/userguide/unstructured-acls.html)
+
+1. KB data source **생성 시** ACL 활성화 (이후 on/off 불가)
+2. Agent Context에 KB connection
+3. data access role(또는 caller)에 `bedrock:Retrieve`, `bedrock:GetDocumentContent`
+4. role trust에 `sts:SetContext`
+5. 호출 자격증명에 **사용자 신원(이메일 포함)** 전파 — 소스 ACL의 이메일이 같아야 함(별칭 해석 없음)
+
+### 6. 본 프로젝트(`installer.py`)가 만드는 IAM
+
+`create_iam_roles()`가 Glue/KB 각각 **ingestion** + **data-access** 역할을 만듭니다. 조회 경로의 핵심은 data-access role의 trust입니다.
+
+**Glue / KB data access role trust** — Context 서비스가 assume 하고, TIP용 `sts:SetContext`를 허용:
+
+```python
+# installer.py — glue_access / kb_access 공통 패턴
+{
+    "Sid": "AllowAWSContextToAssumeRole",
+    "Effect": "Allow",
+    "Principal": {"Service": "context.amazonaws.com"},
+    "Action": ["sts:AssumeRole", "sts:SetContext"],
+    "Condition": {
+        "StringEquals": {"aws:SourceAccount": account_id},
+        "ArnLike": {
+            "aws:SourceArn": f"arn:aws:context:{region}:{account_id}:*"
+        },
+    },
+}
+```
+
+**Glue data access inline policy** — Catalog 메타데이터·S3 객체·Lake Formation 데이터 액세스:
+
+```python
+# installer.py — context-glue-data-access (요약)
+Action: glue:GetDatabase|GetTable|GetPartition|…
+Resource: catalog / database/{businfo} / table/{businfo}/*
+
+Action: s3:ListBucket, s3:GetObject
+Resource: arn:aws:s3:::{bucket}, …/*
+
+Action: lakeformation:GetDataAccess
+Resource: "*"
+```
+
+**KB data access inline policy** — Retrieve + 문서 ACL 검사용 `GetDocumentContent`:
+
+```python
+# installer.py — context-kb-data-access
+Action: bedrock:Retrieve, bedrock:GetDocumentContent, bedrock:GetKnowledgeBase
+Resource: {knowledge_base_arn}
+```
+
+Connection 생성 시 **공유 data access role**을 `accessConfig`로 고정합니다 (`businfo` DB로 scope 제한 + KB ARN):
+
+```python
+# installer.py — create_glue_connection / create_kb_connection
+context.create_connection(
+    ...,
+    accessConfig={"iamRole": {"roleArn": roles["glue_access_role_arn"]}},  # 또는 kb_access
+    ingestionConfig={"roleArn": roles["glue_ingestion_role_arn"]},
+)
+```
+
+역할 ARN은 `config.json`의 `glue_access_role_arn`, `kb_access_role_arn` 등에 저장됩니다.
+
+### 7. search-context MCP 호출 권한
+
+AgentCore Runtime이 Context API를 호출할 때 쓰는 IAM은 `MCP/search-context/installer.py`의 `inline_policy_document()`입니다. **Context를 호출할 수 있는 권한(1차)**만 부여하며, 엔드유저 TIP는 포함하지 않습니다.
+
+```python
+# MCP/search-context/installer.py — ContextApis
+"Action": [
+    "context:GetAgentContext",
+    "context:GetConnection",
+    "context:SearchAgentContext",
+    "context:TraverseAgentContext",
+    "context:ExecuteSql",
+    "context:AgenticRetrieve",
+    "context:ListConnections",
+],
+"Resource": [agent_context_arn, glue_conn, kb_conn, …],
+```
+
+MCP 서버는 기본 자격증명으로 boto3 `context` 클라이언트를 만듭니다 (`context_client.py`). 즉 **서비스(SigV4) 세션**으로 Context를 치며, 현재 Agent UI → search-context 경로에는 **엔드유저 신원 전파(TIP)가 없습니다.**
+
+```python
+# MCP/search-context/context_client.py
+def context_client(region: str | None = None):
+    return boto3.client("context", region_name=region or …)
+```
+
+### 8. 현재 데모의 실제 접근 모델 vs 사용자별 제한
+
+| 항목 | 본 프로젝트 현황 |
+|------|------------------|
+| API 호출 | search-context Runtime role이 Context API 허용 |
+| 원본 읽기 | Glue/KB **공유** data access role (`accessConfig`) |
+| TIP / IdC | **미연결** — 호출자마다 다른 Lake Formation·문서 ACL이 적용되지 않음 |
+| 결과 | Context를 호출할 수 있으면 **role이 볼 수 있는 전체** `businfo`·KB 문서 범위 |
+
+사용자별 제한을 켜려면 (문서 기준 체크리스트):
+
+1. IAM Identity Center(또는 federation) + **Trusted Identity Propagation**으로 호출 세션에 사용자 신원 실기  
+2. AgentCore / Quick 등 consumer가 그 신원을 Context까지 전달하는지 확인  
+3. Glue: Lake Formation에서 사용자·그룹에 테이블 권한 부여 (`IAMAllowedPrincipals` 축소)  
+4. KB: data source ACL crawl 활성화 + 신원에 소스와 동일한 이메일  
+5. 필요 시 `trustedIdentitySources`에 타 계정 IdC/IdP ARN 등록  
+6. data access role trust의 `sts:SetContext` 유지(본 installer는 이미 포함)
+
+요약하면, installer는 **TIP를 받을 수 있는 role 골격(`sts:SetContext` + GetDocumentContent + Lake Formation)**까지는 맞춰 두었고, **엔드유저 신원 전달과 소스 ACL/LF 부여**는 아직 운영 설정 단계입니다.
 
 ## 설치 및 테스트 UI
 
@@ -503,6 +679,13 @@ for row in response["rows"]:
 - [Overview and value proposition](https://docs.aws.amazon.com/context/latest/userguide/what-is-overview.html)
 - [Architecture layers and end-to-end flow](https://docs.aws.amazon.com/context/latest/userguide/how-it-works-architecture-flow.html)
 - [Retrieving context](https://docs.aws.amazon.com/context/latest/userguide/retrieving-context.html)
+- [Governing access](https://docs.aws.amazon.com/context/latest/userguide/governing-access.html)
+- [User-level access with trusted identity propagation](https://docs.aws.amazon.com/context/latest/userguide/identity-user-level-access.html)
+- [Pass user identity through to Context](https://docs.aws.amazon.com/context/latest/userguide/pass-user-identity-through-to-context.html)
+- [Configure identity](https://docs.aws.amazon.com/context/latest/userguide/configure-identity.html)
+- [Amazon Bedrock Managed Knowledge Bases ACLs](https://docs.aws.amazon.com/context/latest/userguide/mkb-acls.html)
+- [Document ACLs from your connectors](https://docs.aws.amazon.com/context/latest/userguide/unstructured-acls.html)
+- [AWS Glue tables and S3 tables](https://docs.aws.amazon.com/context/latest/userguide/glue-data-catalog-source.html)
 - [Search and traverse an Agent context](https://docs.aws.amazon.com/context/latest/userguide/search-and-traverse.html)
 - [Agentic retrieval](https://docs.aws.amazon.com/context/latest/userguide/agentic-retrieval.html)
 - [Query tables with ExecuteSql](https://docs.aws.amazon.com/context/latest/userguide/query-tables-with-executesql.html)
