@@ -7,6 +7,13 @@ export interface AttachedImage {
   previewUrl: string;
 }
 
+export interface LoadedFile {
+  path: string;
+  name: string;
+  size: number;
+  viewUrl?: string;
+}
+
 const ERROR_MESSAGE_DISPLAY_DURATION_MS = 5000;
 
 function extensionFromMime(mime: string): string {
@@ -76,6 +83,7 @@ export function useFileUpload({ disabled = false }: UseFileUploadOptions = {}) {
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<AttachedImage[]>([]);
+  const [loadedFiles, setLoadedFiles] = useState<LoadedFile[]>([]);
   const attachmentsRef = useRef<AttachedImage[]>([]);
   const uploadingRef = useRef(false);
 
@@ -179,6 +187,35 @@ export function useFileUpload({ disabled = false }: UseFileUploadOptions = {}) {
       }
       return [];
     });
+    setLoadedFiles([]);
+  }, []);
+
+  const attachExistingFile = useCallback(
+    (file: LoadedFile) => {
+      if (disabled) return;
+      const path = (file.path || "").trim();
+      const name = (file.name || "").trim();
+      if (!path || !name) return;
+      const size = Number(file.size);
+      const viewUrl = (file.viewUrl || "").trim();
+      setLoadedFiles((prev) => {
+        const next = prev.filter((item) => item.path !== path);
+        return [
+          ...next,
+          {
+            path,
+            name,
+            size: Number.isFinite(size) && size > 0 ? size : 0,
+            ...(viewUrl ? { viewUrl } : {}),
+          },
+        ];
+      });
+    },
+    [disabled],
+  );
+
+  const removeLoadedFile = useCallback((path: string) => {
+    setLoadedFiles((prev) => prev.filter((item) => item.path !== path));
   }, []);
 
   const [dragOver, setDragOver] = useState(false);
@@ -230,12 +267,15 @@ export function useFileUpload({ disabled = false }: UseFileUploadOptions = {}) {
     uploading,
     uploadError,
     attachments,
+    loadedFiles,
     dragOver,
     isUploading: () => uploadingRef.current,
     clearUploadError,
     uploadImageFiles,
     uploadRagFile,
+    attachExistingFile,
     removeAttachment,
+    removeLoadedFile,
     clearAttachments,
     onDragEnter,
     onDragOver,

@@ -19,7 +19,23 @@ function upsertToolEvent(prev: ToolEvent[], event: ToolEvent): ToolEvent[] {
     );
     if (idx >= 0) {
       const next = [...prev];
-      next[idx] = event;
+      const prevEvent = next[idx];
+      next[idx] = {
+        ...prevEvent,
+        ...event,
+        // Keep labels if a later partial update omits them.
+        skillName: event.skillName || prevEvent.skillName,
+        mcpServer: event.mcpServer || prevEvent.mcpServer,
+        input:
+          event.input &&
+          !(
+            typeof event.input === "object" &&
+            !Array.isArray(event.input) &&
+            Object.keys(event.input as object).length === 0
+          )
+            ? event.input
+            : prevEvent.input,
+      };
       return next;
     }
     if (event.type === "tool" && event.tool) {
@@ -28,10 +44,20 @@ function upsertToolEvent(prev: ToolEvent[], event: ToolEvent): ToolEvent[] {
       );
       if (byName >= 0) {
         const next = [...prev];
+        const prevEvent = next[byName];
         next[byName] =
           event.toolUseId && event.toolUseId !== event.tool
-            ? event
-            : { ...next[byName], ...event };
+            ? {
+                ...event,
+                skillName: event.skillName || prevEvent.skillName,
+                mcpServer: event.mcpServer || prevEvent.mcpServer,
+              }
+            : {
+                ...prevEvent,
+                ...event,
+                skillName: event.skillName || prevEvent.skillName,
+                mcpServer: event.mcpServer || prevEvent.mcpServer,
+              };
         return next;
       }
     }

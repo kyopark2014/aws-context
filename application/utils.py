@@ -301,18 +301,19 @@ def load_config():
         logger.error(f"Error loading config: {e}")
         config = {}
 
-        projectName = "rag-managed-kb"
+        projectName = "aws-context"
         session = boto3.Session()
         region = session.region_name
         config['region'] = region
         config['projectName'] = projectName
+        config['knowledge_base_name'] = "aws-context-managed-kb"
         
         sts = boto3.client("sts")
         response = sts.get_caller_identity()
         accountId = response["Account"]
         config['accountId'] = accountId
-        # Shared RAG bucket used across rag-* projects (not per-project name).
-        config['s3_bucket'] = f'storage-for-rag-project-{accountId}-{region}'
+        # Dedicated aws-context bucket (not the shared rag-managed-kb bucket).
+        config['s3_bucket'] = f'storage-for-aws-context-{accountId}-{region}'
         config['s3_docs_prefix'] = f'docs/{projectName}/'
         config['s3_uri'] = (
             f"s3://{config['s3_bucket']}/docs/{projectName}/"
@@ -503,43 +504,384 @@ data_source_id = config.get('data_source_id')
 region = config.get('region', 'us-west-2')
 s3_bucket = config.get(
     's3_bucket',
-    f'storage-for-rag-project-{accountId}-{region}',
+    f'storage-for-aws-context-{accountId}-{region}',
 )
+# Migrate away from the shared rag-managed-kb bucket if still configured.
+if isinstance(s3_bucket, str) and s3_bucket.startswith("storage-for-rag-project-"):
+    s3_bucket = f"storage-for-aws-context-{accountId}-{region}"
+    config["s3_bucket"] = s3_bucket
 s3_docs_prefix = config.get('s3_docs_prefix', f'docs/{projectName}/')
 s3_uri = config.get(
     's3_uri',
     f's3://{s3_bucket}/{s3_docs_prefix.lstrip("/")}',
 )
+if s3_bucket and not str(s3_uri).startswith(f"s3://{s3_bucket}/"):
+    s3_uri = f"s3://{s3_bucket}/{str(s3_docs_prefix).lstrip('/')}"
+    config["s3_uri"] = s3_uri
 sharing_url = config.get('sharing_url', '')
 
-def update_sharing_url():
-    """Look up CloudFront distribution domain for this project and save as sharing_url."""
-    try:
-        cf_client = boto3.client('cloudfront', region_name=region)
-        paginator = cf_client.get_paginator('list_distributions')
-        target_origin_id = f"s3-{projectName}"
 
+def ensure_s3_bucket(bucket_name: str | None = None) -> str:
+    """Create ``storage-for-aws-context-{account}-{region}`` if it does not exist."""
+    from botocore.exceptions import ClientError
+
+    global s3_bucket
+    name = (bucket_name or s3_bucket or "").strip()
+    if not name:
+        name = f"storage-for-aws-context-{accountId}-{bedrock_region}"
+    region_name = bedrock_region or region or "us-west-2"
+    s3_client = boto3.client("s3", region_name=region_name)
+
+    def _create() -> None:
+        logger.info("Creating S3 bucket: %s", name)
+        if region_name == "us-east-1":
+            s3_client.create_bucket(Bucket=name)
+        else:
+            s3_client.create_bucket(
+                Bucket=name,
+                CreateBucketConfiguration={"LocationConstraint": region_name},
+            )
+        s3_client.put_public_access_block(
+            Bucket=name,
+            PublicAccessBlockConfiguration={
+                "BlockPublicAcls": True,
+                "IgnorePublicAcls": True,
+                "BlockPublicPolicy": True,
+                "RestrictPublicBuckets": True,
+            },
+        )
+        s3_client.put_bucket_cors(
+            Bucket=name,
+            CORSConfiguration={
+                "CORSRules": [
+                    {
+                        "AllowedHeaders": ["*"],
+                        "AllowedMethods": ["GET", "POST", "PUT", "HEAD"],
+                        "AllowedOrigins": ["*"],
+                        "MaxAgeSeconds": 3000,
+                    }
+                ]
+            },
+        )
+        logger.info("S3 bucket created: %s", name)
+
+    try:
+        s3_client.head_bucket(Bucket=name)
+        logger.info("Using existing S3 bucket: %s", name)
+    except ClientError as exc:
+        error_code = str((exc.response or {}).get("Error", {}).get("Code") or "")
+        http_status = (exc.response or {}).get("ResponseMetadata", {}).get(
+            "HTTPStatusCode"
+        )
+        missing = error_code in ("404", "NoSuchBucket", "NotFound") or http_status == 404
+        if missing:
+            try:
+                _create()
+            except ClientError as create_exc:
+                create_code = str(
+                    (create_exc.response or {}).get("Error", {}).get("Code") or ""
+                )
+                if create_code not in (
+                    "BucketAlreadyOwnedByYou",
+                    "BucketAlreadyExists",
+                ):
+                    logger.error(
+                        "Failed to ensure S3 bucket %s: %s",
+                        name,
+                        traceback.format_exc(),
+                    )
+                    raise
+                logger.info("S3 bucket already exists: %s", name)
+        else:
+            # 403 often means the bucket exists but HeadBucket is denied.
+            logger.warning(
+                "head_bucket(%s) failed (%s); assuming bucket is usable",
+                name,
+                error_code or http_status,
+            )
+
+    s3_bucket = name
+    if config.get("s3_bucket") != name or not str(
+        config.get("s3_uri") or ""
+    ).startswith(f"s3://{name}/"):
+        config["s3_bucket"] = name
+        config["s3_uri"] = f"s3://{name}/{str(s3_docs_prefix).lstrip('/')}"
+        try:
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(config, f, indent=2)
+                f.write("\n")
+        except OSError as e:
+            logger.warning("Failed to persist s3_bucket to config: %s", e)
+    return name
+
+# Shared CloudFront used by rag-managed-kb / aws-context (see README).
+SHARED_CLOUDFRONT_DISTRIBUTION_ID = "E3JDPI9KDXGKCH"
+AWS_CONTEXT_CF_ORIGIN_ID = "s3-aws-context"
+
+
+def _persist_sharing_config(url: str, dist_id: str | None = None) -> str:
+    config["sharing_url"] = url
+    if dist_id:
+        config["cloudfront_distribution_id"] = dist_id
+    try:
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
+            f.write("\n")
+    except OSError as e:
+        logger.warning("Failed to persist sharing_url: %s", e)
+    return url
+
+
+def _cf_behavior_for_origin(origin_id: str, path_pattern: str, template: dict) -> dict:
+    behavior = {
+        "PathPattern": path_pattern,
+        "TargetOriginId": origin_id,
+        "ViewerProtocolPolicy": template.get(
+            "ViewerProtocolPolicy", "redirect-to-https"
+        ),
+        "AllowedMethods": template.get(
+            "AllowedMethods",
+            {
+                "Quantity": 2,
+                "Items": ["HEAD", "GET"],
+                "CachedMethods": {"Quantity": 2, "Items": ["HEAD", "GET"]},
+            },
+        ),
+        "SmoothStreaming": template.get("SmoothStreaming", False),
+        "Compress": template.get("Compress", True),
+        "LambdaFunctionAssociations": template.get(
+            "LambdaFunctionAssociations", {"Quantity": 0}
+        ),
+        "FunctionAssociations": template.get(
+            "FunctionAssociations", {"Quantity": 0}
+        ),
+        "FieldLevelEncryptionId": template.get("FieldLevelEncryptionId", ""),
+        "TrustedSigners": template.get(
+            "TrustedSigners", {"Enabled": False, "Quantity": 0}
+        ),
+        "TrustedKeyGroups": template.get(
+            "TrustedKeyGroups", {"Enabled": False, "Quantity": 0}
+        ),
+        "GrpcConfig": template.get("GrpcConfig", {"Enabled": False}),
+    }
+    if template.get("CachePolicyId"):
+        behavior["CachePolicyId"] = template["CachePolicyId"]
+    if template.get("OriginRequestPolicyId"):
+        behavior["OriginRequestPolicyId"] = template["OriginRequestPolicyId"]
+    if template.get("ResponseHeadersPolicyId"):
+        behavior["ResponseHeadersPolicyId"] = template["ResponseHeadersPolicyId"]
+    return behavior
+
+
+def ensure_cloudfront_aws_context_origin(
+    *,
+    dist_id: str | None = None,
+    bucket: str | None = None,
+) -> str | None:
+    """Ensure shared CF has origin ``s3-aws-context`` for the aws-context bucket."""
+    from botocore.exceptions import ClientError
+
+    distribution_id = (
+        dist_id
+        or config.get("cloudfront_distribution_id")
+        or SHARED_CLOUDFRONT_DISTRIBUTION_ID
+    )
+    bucket_name = (bucket or s3_bucket or "").strip()
+    if not bucket_name:
+        bucket_name = f"storage-for-aws-context-{accountId}-{region}"
+    origin_id = AWS_CONTEXT_CF_ORIGIN_ID
+    region_name = bedrock_region or region or "us-west-2"
+    origin_domain = f"{bucket_name}.s3.{region_name}.amazonaws.com"
+    path_patterns = [
+        "docs/aws-context/*",
+        "*/documents/*",
+    ]
+
+    cf_client = boto3.client("cloudfront", region_name=region)
+    try:
+        resp = cf_client.get_distribution_config(Id=distribution_id)
+    except ClientError as e:
+        logger.warning("CloudFront %s not found: %s", distribution_id, e)
+        return None
+
+    etag = resp["ETag"]
+    cfg = resp["DistributionConfig"]
+    origins = cfg.setdefault("Origins", {"Quantity": 0, "Items": []})
+    items = origins.setdefault("Items", [])
+    default_behavior = cfg.get("DefaultCacheBehavior") or {}
+
+    # Reuse OAI from an existing S3 origin when present.
+    oai_path = ""
+    for origin in items:
+        oai_path = (
+            (origin.get("S3OriginConfig") or {}).get("OriginAccessIdentity") or ""
+        ).strip()
+        if oai_path:
+            break
+    if not oai_path:
+        logger.warning(
+            "CloudFront %s has no S3 OAI; cannot attach %s safely",
+            distribution_id,
+            origin_id,
+        )
+        return f"https://{cf_client.get_distribution(Id=distribution_id)['Distribution']['DomainName']}"
+
+    existing = next((o for o in items if o.get("Id") == origin_id), None)
+    changed = False
+    if existing:
+        if existing.get("DomainName") != origin_domain:
+            existing["DomainName"] = origin_domain
+            existing["S3OriginConfig"] = {
+                "OriginAccessIdentity": oai_path,
+                "OriginReadTimeout": 30,
+            }
+            changed = True
+            logger.info("Updated CloudFront origin %s → %s", origin_id, origin_domain)
+    else:
+        items.append(
+            {
+                "Id": origin_id,
+                "DomainName": origin_domain,
+                "OriginPath": "",
+                "CustomHeaders": {"Quantity": 0},
+                "S3OriginConfig": {
+                    "OriginAccessIdentity": oai_path,
+                    "OriginReadTimeout": 30,
+                },
+                "ConnectionAttempts": 3,
+                "ConnectionTimeout": 10,
+                "OriginShield": {"Enabled": False},
+                "OriginAccessControlId": "",
+            }
+        )
+        changed = True
+        logger.info("Added CloudFront origin %s → %s", origin_id, origin_domain)
+
+    origins["Quantity"] = len(items)
+
+    cache = cfg.setdefault("CacheBehaviors", {"Quantity": 0, "Items": []})
+    behaviors = cache.setdefault("Items", [])
+    for pattern in path_patterns:
+        match = next(
+            (b for b in behaviors if b.get("PathPattern") == pattern), None
+        )
+        if match:
+            if match.get("TargetOriginId") != origin_id:
+                match["TargetOriginId"] = origin_id
+                changed = True
+            continue
+        behaviors.append(
+            _cf_behavior_for_origin(origin_id, pattern, default_behavior)
+        )
+        changed = True
+        logger.info(
+            "Added CloudFront cache behavior %s → %s", pattern, origin_id
+        )
+    cache["Quantity"] = len(behaviors)
+    # CloudFront matches more-specific patterns first when ordered;
+    # keep aws-context behaviors ahead of any catch-alls.
+    behaviors.sort(
+        key=lambda b: (
+            0 if (b.get("PathPattern") or "").startswith("docs/") else 1,
+            b.get("PathPattern") or "",
+        )
+    )
+
+    if changed:
+        cf_client.update_distribution(
+            Id=distribution_id,
+            IfMatch=etag,
+            DistributionConfig=cfg,
+        )
+        logger.info("Updated CloudFront distribution %s", distribution_id)
+
+    # Bucket policy: allow the shared OAI to read this bucket.
+    oai_id = oai_path.rsplit("/", 1)[-1]
+    s3_client = boto3.client("s3", region_name=region_name)
+    policy_doc = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "AllowCloudFrontAccess",
+                "Effect": "Allow",
+                "Principal": {
+                    "AWS": (
+                        "arn:aws:iam::cloudfront:user/"
+                        f"CloudFront Origin Access Identity {oai_id}"
+                    )
+                },
+                "Action": "s3:GetObject",
+                "Resource": [f"arn:aws:s3:::{bucket_name}/*"],
+            }
+        ],
+    }
+    try:
+        s3_client.put_bucket_policy(
+            Bucket=bucket_name, Policy=json.dumps(policy_doc)
+        )
+        logger.info("Ensured OAI bucket policy on %s", bucket_name)
+    except ClientError as e:
+        logger.warning("Failed to set bucket policy on %s: %s", bucket_name, e)
+
+    domain = cf_client.get_distribution(Id=distribution_id)["Distribution"][
+        "DomainName"
+    ]
+    return f"https://{domain}"
+
+
+def update_sharing_url():
+    """Resolve sharing_url from shared CloudFront (E3JDPI9KDXGKCH) + aws-context origin."""
+    try:
+        dist_id = (
+            config.get("cloudfront_distribution_id")
+            or SHARED_CLOUDFRONT_DISTRIBUTION_ID
+        )
+        url = ensure_cloudfront_aws_context_origin(
+            dist_id=dist_id, bucket=s3_bucket
+        )
+        if url:
+            logger.info("sharing_url found: %s", url)
+            return _persist_sharing_config(url, dist_id)
+
+        # Fallback: match by origin id or bucket domain.
+        cf_client = boto3.client("cloudfront", region_name=region)
+        target_origin_ids = {
+            AWS_CONTEXT_CF_ORIGIN_ID,
+            f"s3-{projectName}",
+            "s3-agent-skills",
+            "s3-rag-managed-kb",
+        }
+        bucket_domain_prefix = f"{s3_bucket}.s3." if s3_bucket else ""
+        paginator = cf_client.get_paginator("list_distributions")
         for page in paginator.paginate():
-            dist_list = page.get('DistributionList', {})
-            for dist in dist_list.get('Items', []):
-                origins = dist.get('Origins', {}).get('Items', [])
-                for origin in origins:
-                    if origin['Id'] == target_origin_id:
-                        domain = dist['DomainName']
-                        url = f"https://{domain}"
-                        logger.info(f"sharing_url found: {url}")
-                        config['sharing_url'] = url
-                        with open(config_path, "w", encoding="utf-8") as f:
-                            json.dump(config, f, indent=2)
-                        return url
-        logger.warning(f"CloudFront distribution with origin '{target_origin_id}' not found")
+            for dist in page.get("DistributionList", {}).get("Items", []):
+                for origin in dist.get("Origins", {}).get("Items", []):
+                    oid = origin.get("Id") or ""
+                    domain_name = origin.get("DomainName") or ""
+                    if oid in target_origin_ids or (
+                        bucket_domain_prefix
+                        and domain_name.startswith(bucket_domain_prefix)
+                    ):
+                        url = f"https://{dist['DomainName']}"
+                        logger.info("sharing_url found: %s (origin=%s)", url, oid)
+                        return _persist_sharing_config(url, dist.get("Id"))
+
+        logger.warning(
+            "CloudFront distribution for aws-context sharing_url not found "
+            "(tried %s / origins %s)",
+            dist_id,
+            sorted(target_origin_ids),
+        )
     except Exception:
-        err_msg = traceback.format_exc()
-        logger.info(f"Failed to look up sharing_url: {err_msg}")
-    return ''
+        logger.info("Failed to look up sharing_url: %s", traceback.format_exc())
+    return ""
+
 
 if not sharing_url:
     sharing_url = update_sharing_url()
+else:
+    # Keep module global aligned if config already has sharing_url.
+    sharing_url = str(sharing_url).rstrip("/")
 
 def update_rag_info():
     knowledge_base_id = None
@@ -555,7 +897,10 @@ def update_rag_info():
         )
         logger.info(f"(list_knowledge_bases) response: {response}")
         
-        knowledge_base_name = projectName
+        knowledge_base_name = (
+            config.get("knowledge_base_name")
+            or "aws-context-managed-kb"
+        )
         if "knowledgeBaseSummaries" in response:
             summaries = response["knowledgeBaseSummaries"]
             for summary in summaries:
@@ -564,7 +909,7 @@ def update_rag_info():
                     logger.info(f"knowledge_base_id: {knowledge_base_id}")
 
         if not knowledge_base_id:
-            logger.warning(f"Knowledge Base not found for project: {knowledge_base_name}")
+            logger.warning(f"Knowledge Base not found: {knowledge_base_name}")
             return knowledge_base_id, data_source_id
 
         if not s3_bucket:
@@ -577,17 +922,22 @@ def update_rag_info():
         )        
         logger.info(f"(list_data_sources) response: {response}")
         
-        data_source_name = sanitize_data_source_name(s3_bucket)
+        preferred_ds_names = {
+            "aws-context-managed-kb-s3",
+            sanitize_data_source_name(s3_bucket),
+            sanitize_data_source_name(f"{projectName}-s3"),
+        }
         if 'dataSourceSummaries' in response:
             for data_source in response['dataSourceSummaries']:
                 logger.info(f"data_source: {data_source}")
-                if data_source['name'] == data_source_name:
+                if data_source.get('name') in preferred_ds_names:
                     data_source_id = data_source['dataSourceId']
                     logger.info(f"data_source_id: {data_source_id}")
                     break    
         
         # save config
         config['knowledge_base_id'] = knowledge_base_id
+        config['knowledge_base_name'] = knowledge_base_name
         config['data_source_id'] = data_source_id
         config['s3_bucket'] = s3_bucket
         config['region'] = region
@@ -699,7 +1049,8 @@ def upload_to_s3(
     """Upload a file to S3 under docs/{projectName}/ (or images/) and return metadata."""
     from urllib import parse
 
-    if not s3_bucket:
+    bucket = ensure_s3_bucket()
+    if not bucket:
         logger.error("s3_bucket is not configured")
         return None
 
@@ -723,7 +1074,7 @@ def upload_to_s3(
         user_meta = {"content_type": content_type}
 
         put_params = {
-            "Bucket": s3_bucket,
+            "Bucket": bucket,
             "Key": s3_key,
             "Metadata": user_meta,
             "Body": file_bytes,

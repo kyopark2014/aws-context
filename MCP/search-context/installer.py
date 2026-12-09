@@ -63,11 +63,14 @@ _CONTEXT_KEYS = (
     "kb_connection_arn",
     "knowledge_base_id",
     "knowledge_base_arn",
+    "knowledge_base_name",
     "glue_database",
     "glue_table",
     "glue_table_arn",
     "glue_query_table",
     "glue_query_table_arn",
+    "sharing_url",
+    "cloudfront_distribution_id",
 )
 
 
@@ -94,9 +97,28 @@ def load_config() -> dict[str, Any]:
             print(f"Warning: failed to read parent config.json: {e}")
 
     if parent:
+        # Connection / KB ids must track parent — setdefault left stale
+        # conn-… after Managed KB recreate (ResourceNotFoundException).
+        _overwrite_keys = (
+            "kb_connection_id",
+            "kb_connection_arn",
+            "glue_connection_id",
+            "glue_connection_arn",
+            "knowledge_base_id",
+            "knowledge_base_arn",
+            "knowledge_base_name",
+            "agent_context_id",
+            "agent_context_arn",
+            "glue_query_table",
+            "glue_query_table_arn",
+            "sharing_url",
+            "cloudfront_distribution_id",
+        )
         for key in _CONTEXT_KEYS:
-            if parent.get(key) is not None:
-                config.setdefault(key, parent[key])
+            if parent.get(key) is None:
+                continue
+            if key in _overwrite_keys or key not in config:
+                config[key] = parent[key]
         config.setdefault(
             "projectName",
             parent.get("projectName") or parent.get("project_name") or "aws-context",

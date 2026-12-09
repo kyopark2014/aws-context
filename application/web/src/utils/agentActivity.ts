@@ -58,7 +58,23 @@ function stringField(
 function skillNameFromEvent(event: ToolEvent): string | undefined {
   if (event.skillName) return event.skillName;
   if (event.tool !== "get_skill_instructions") return undefined;
-  return stringField(inputRecord(event.input), "skill_name", "skillName");
+  const fromInput = stringField(
+    inputRecord(event.input),
+    "skill_name",
+    "skillName",
+    "skill",
+    "name",
+  );
+  if (fromInput) return fromInput;
+  const plugin = stringField(inputRecord(event.input), "plugin_name", "pluginName");
+  if (plugin && plugin !== "base") return plugin;
+  if (typeof event.input === "string") {
+    const match = event.input.match(
+      /"(?:skill_name|skillName|skill)"\s*:\s*"([^"]+)"/,
+    );
+    if (match?.[1]?.trim()) return match[1].trim();
+  }
+  return undefined;
 }
 
 function pathFromEvent(event: ToolEvent): string | undefined {

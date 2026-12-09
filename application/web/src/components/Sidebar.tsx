@@ -4,12 +4,14 @@ import { useTheme } from "../hooks/useTheme";
 import type { Theme } from "../theme";
 import type { AppConfig, Task } from "../types";
 import { ConfigDrawer } from "./ConfigDrawer";
+import { DocumentsListModal } from "./DocumentsListModal";
 import { LlmGatewayModal } from "./LlmGatewayModal";
 import { TaskListItem } from "./TaskListItem";
 import {
   AppearanceIcon,
   ChevronIcon,
   DashboardIcon,
+  DocumentsIcon,
   GuardrailIcon,
   LlmGatewayIcon,
   LogoutIcon,
@@ -83,6 +85,7 @@ export function Sidebar({
   const appearanceBtnRef = useRef<HTMLButtonElement>(null);
   const settingsSectionRef = useRef<HTMLDivElement>(null);
   const [llmGatewayOpen, setLlmGatewayOpen] = useState(false);
+  const [documentsOpen, setDocumentsOpen] = useState(false);
   const [settingsExpanded, setSettingsExpanded] = useState(false);
   const { theme, setTheme } = useTheme();
   const skills = activeTask?.skills ?? config?.default_skills ?? [];
@@ -99,6 +102,7 @@ export function Sidebar({
   function collapseSettings() {
     setSettingsExpanded(false);
     setLlmGatewayOpen(false);
+    setDocumentsOpen(false);
     onCloseDrawer();
   }
 
@@ -127,7 +131,12 @@ export function Sidebar({
       if (!(target instanceof Element)) return;
       if (settingsSectionRef.current?.contains(target)) return;
       if (target.closest(".config-popover")) return;
-      if (target.closest(".modal-overlay, .llm-gateway-modal, .knowledge-graph-modal")) return;
+      if (
+        target.closest(
+          ".modal-overlay, .llm-gateway-modal, .knowledge-graph-modal, .documents-doc-list-modal, .documents-configure-modal, .sync-progress-modal",
+        )
+      )
+        return;
       collapseSettings();
     }
 
@@ -411,6 +420,20 @@ export function Sidebar({
                 />
               </div>
               <button
+                type="button"
+                className={`sidebar-menu-btn${documentsOpen ? " is-active" : ""}`}
+                aria-expanded={documentsOpen}
+                aria-haspopup="dialog"
+                onClick={() => {
+                  onCloseDrawer();
+                  setLlmGatewayOpen(false);
+                  setDocumentsOpen(true);
+                }}
+              >
+                <DocumentsIcon className="sidebar-icon" />
+                <span>Documents</span>
+              </button>
+              <button
                 ref={appearanceBtnRef}
                 type="button"
                 className={`sidebar-menu-btn${drawer === "appearance" ? " is-active" : ""}`}
@@ -485,6 +508,10 @@ export function Sidebar({
         />
       )}
 
+
+      {documentsOpen && (
+        <DocumentsListModal onClose={() => setDocumentsOpen(false)} />
+      )}
 
       {llmGatewayOpen && activeTask && (
         <LlmGatewayModal

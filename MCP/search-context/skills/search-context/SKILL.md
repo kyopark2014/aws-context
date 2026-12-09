@@ -9,7 +9,7 @@ AWS Context **Agent Context**에 연결된 두 소스를 조회합니다.
 
 | 소스 | 내용 |
 |------|------|
-| Bedrock Managed KB (`rag-managed-kb`) | 업로드된 문서(비정형) |
+| Bedrock Managed KB (`aws-context-managed-kb`) | 업로드된 문서(비정형) |
 | Glue `businfo` / `businfo_parquet` | 버스 도착 수집 데이터(정형) |
 
 도구 JSON만 근거로 답하세요. 추측으로 행·인용을 만들지 마세요.
@@ -37,7 +37,22 @@ AWS Context **Agent Context**에 연결된 두 소스를 조회합니다.
 2. **스키마/엔티티** — `context_search`. 필요 시 `nodeId`로 `context_traverse`.
 3. **숫자·집계** — `context_execute_sql` (아래 SQL 규칙).
 4. **문서+데이터 혼합 질문** — `context_agentic_retrieve`.
-5. 사용자에게는 한국어로 요약하고, 근거(테이블/문서)를 짧게 밝히세요.
+5. 사용자에게는 한국어로 요약하고, **근거(sources / documentId / url)** 를 밝히세요.
+
+## Groundness (출처)
+
+`context_agentic_retrieve` 결과는 다음을 포함합니다.
+
+| 필드 | 용도 |
+|------|------|
+| `sources[]` | UI Reference용 요약 — `documentId`, `title`, `uri`(`s3://…`), `url`(공유 URL), `content` |
+| `citations[]` | 답변 구간별 참조 (`documentId` / `nodeId`) |
+| `retrievedContext[]` | 문서 본문 스니펫 |
+
+답변 시:
+1. 본문에서 주장한 내용은 `sources` / `citations`의 문서만 인용하세요.
+2. 가능하면 문서 **title**과 **url**(없으면 `documentId`)을 함께 적으세요.
+3. 출처 없는 세부 수치·문구는 만들지 마세요.
 
 ## SQL 규칙 (ExecuteSql)
 
@@ -64,12 +79,14 @@ LIMIT 10
 
 1. ad-hoc `boto3`/`aws` CLI를 새로 짜지 마세요. 위 MCP 도구만 사용합니다.
 2. `context_search` 결과의 `nodeId` 없이 Traverse 하지 마세요.
-3. KB 문서 내용은 `context_agentic_retrieve` 또는 search 결과의 summary만 인용하세요.
+3. KB 문서 내용은 `context_agentic_retrieve`의 `sources`/`retrievedContext`만 인용하세요.
 4. SQL 실패 시 원본 `businfo`로 재시도하지 말고 `businfo_parquet` ARN을 확인하세요.
 5. 도구 오류 JSON(`ok: false`)을 사용자에게 숨기지 말고 원인을 짧게 설명하세요.
+6. 문서 답변 끝에는 사용한 출처(title + url/documentId)를 짧게 나열하세요.
 
 ## Response Style
 
 - 한국어 **합니다체**
 - 표·목록으로 결과를 정리
 - 긴 retrievedContext는 핵심만 요약
+- 문서 질의는 반드시 출처(groundness)를 포함

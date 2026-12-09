@@ -4,12 +4,12 @@ AWS Context installer.
 
 Creates:
   1) Glue Data Catalog connection scoped to analytics-for-bus-schedule `businfo`
-  2) Bedrock Managed Knowledge Base connection from rag-managed-kb
+  2) Bedrock Managed Knowledge Base ``aws-context-managed-kb`` (+ Context connection)
   3) Agent Context that maps both connections
   4) IAM ingestion / data-access roles
   5) search-context MCP AgentCore Runtime via ``MCP/search-context/installer.py``
 
-Does NOT create the Managed KB or businfo Glue/S3 pipeline — those must already exist.
+Creates the Managed KB if missing. Glue ``businfo`` must already exist.
 """
 
 from __future__ import annotations
@@ -31,12 +31,14 @@ from botocore.exceptions import ClientError
 # Configuration
 # ---------------------------------------------------------------------------
 project_name = "aws-context"
-region = "us-west-2"  # Must match rag-managed-kb Managed KB region
+region = "us-west-2"
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.json"
-RAG_CONFIG_PATH = ROOT.parent / "rag-managed-kb" / "application" / "config.json"
+APP_CONFIG_PATH = ROOT / "application" / "config.json"
 BUS_CONFIG_PATH = ROOT.parent / "analytics-for-bus-schedule" / "config.json"
+MANAGED_KB_NAME = "aws-context-managed-kb"
+DEFAULT_DOCS_PREFIX = "docs/aws-context/"
 
 GLUE_DATABASE = "businfo"
 GLUE_TABLE = "businfo"
@@ -95,43 +97,83 @@ def save_config(data: Dict[str, Any]) -> None:
     logger.info(f"Saved config → {CONFIG_PATH}")
 
 
-def resolve_knowledge_base() -> Dict[str, str]:
-    """Prefer rag-managed-kb config; fall back to live Bedrock lookup by name."""
-    rag = load_json(RAG_CONFIG_PATH)
-    kb_id = rag.get("knowledge_base_id")
-    if kb_id:
-        kb = bedrock_agent.get_knowledge_base(knowledgeBaseId=kb_id)["knowledgeBase"]
-        if kb.get("status") != "ACTIVE":
-            raise RuntimeError(f"Managed KB {kb_id} status={kb.get('status')}")
-        return {
-            "knowledge_base_id": kb_id,
-            "knowledge_base_arn": kb["knowledgeBaseArn"],
-            "knowledge_base_name": kb.get("name", "rag-managed-kb"),
-            "data_source_id": rag.get("data_source_id", ""),
-            "s3_bucket": rag.get("s3_bucket", ""),
-            "s3_docs_prefix": rag.get("s3_docs_prefix", ""),
-        }
+def _docs_bucket_name() -> str:
+    return f"storage-for-aws-context-{account_id}-{region}"
 
-    # Fallback: find by name
-    paginator = bedrock_agent.get_paginator("list_knowledge_bases")
-    for page in paginator.paginate():
-        for item in page.get("knowledgeBaseSummaries", []):
-            if item.get("name") == "rag-managed-kb" and item.get("status") == "ACTIVE":
-                kb = bedrock_agent.get_knowledge_base(
-                    knowledgeBaseId=item["knowledgeBaseId"]
-                )["knowledgeBase"]
-                return {
-                    "knowledge_base_id": item["knowledgeBaseId"],
-                    "knowledge_base_arn": kb["knowledgeBaseArn"],
-                    "knowledge_base_name": "rag-managed-kb",
-                    "data_source_id": "",
-                    "s3_bucket": "",
-                    "s3_docs_prefix": "",
-                }
-    raise RuntimeError(
-        "rag-managed-kb Managed Knowledge Base not found. "
-        "Run rag-managed-kb/installer.py first."
+
+def ensure_docs_s3_bucket() -> str:
+    """Ensure dedicated aws-context S3 bucket exists."""
+    import botocore
+
+    bucket = _docs_bucket_name()
+    s3 = boto3.client("s3", region_name=region)
+    try:
+        s3.head_bucket(Bucket=bucket)
+        logger.info(f"  Using S3 bucket: {bucket}")
+        return bucket
+    except botocore.exceptions.ClientError:
+        pass
+    logger.info(f"  Creating S3 bucket: {bucket}")
+    if region == "us-east-1":
+        s3.create_bucket(Bucket=bucket)
+    else:
+        s3.create_bucket(
+            Bucket=bucket,
+            CreateBucketConfiguration={"LocationConstraint": region},
+        )
+    s3.put_public_access_block(
+        Bucket=bucket,
+        PublicAccessBlockConfiguration={
+            "BlockPublicAcls": True,
+            "IgnorePublicAcls": True,
+            "BlockPublicPolicy": True,
+            "RestrictPublicBuckets": True,
+        },
     )
+    return bucket
+
+
+def resolve_knowledge_base() -> Dict[str, str]:
+    """Create or reuse Managed KB ``aws-context-managed-kb``."""
+    # Import locally so installer stays runnable without package install.
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from application.services.managed_kb import ensure_managed_knowledge_base
+
+    bucket = ensure_docs_s3_bucket()
+    kb = ensure_managed_knowledge_base(
+        region=region,
+        account_id=account_id,
+        bucket=bucket,
+        docs_prefix=DEFAULT_DOCS_PREFIX,
+        ensure_default_ds=True,
+    )
+    # Keep application/config.json in sync for the Agent UI.
+    app_cfg = load_json(APP_CONFIG_PATH)
+    app_cfg.update(
+        {
+            "region": region,
+            "projectName": project_name,
+            "accountId": account_id,
+            "s3_bucket": bucket,
+            "s3_docs_prefix": kb.get("s3_docs_prefix") or DEFAULT_DOCS_PREFIX,
+            "s3_uri": (
+                f"s3://{bucket}/"
+                f"{(kb.get('s3_docs_prefix') or DEFAULT_DOCS_PREFIX).lstrip('/')}"
+            ),
+            "knowledge_base_id": kb["knowledge_base_id"],
+            "knowledge_base_arn": kb["knowledge_base_arn"],
+            "knowledge_base_name": kb["knowledge_base_name"],
+            "data_source_id": kb.get("data_source_id") or None,
+        }
+    )
+    with APP_CONFIG_PATH.open("w", encoding="utf-8") as f:
+        json.dump(app_cfg, f, indent=2)
+        f.write("\n")
+    logger.info(
+        f"  ✓ Managed KB: {kb['knowledge_base_name']} ({kb['knowledge_base_id']})"
+    )
+    return kb
 
 
 def resolve_businfo() -> Dict[str, str]:
@@ -621,17 +663,83 @@ def create_glue_connection(roles: Dict[str, str], bus: Dict[str, str]) -> Dict[s
 
 def create_kb_connection(roles: Dict[str, str], kb: Dict[str, str]) -> Dict[str, str]:
     logger.info("[4/7] Creating Bedrock Managed KB connection")
+    target_arn = kb["knowledge_base_arn"]
     existing = find_connection_by_name(KB_CONNECTION_NAME)
     if existing:
         conn = wait_connection_active(existing["id"])
-        logger.info(f"  ✓ Reusing connection: {conn['id']}")
-        return {"connection_id": conn["id"], "connection_arn": conn["arn"]}
+        current_arn = (
+            (conn.get("dataSource") or {}).get("location") or {}
+        ).get("arn")
+        if current_arn == target_arn:
+            logger.info(f"  ✓ Reusing connection: {conn['id']}")
+            return {"connection_id": conn["id"], "connection_arn": conn["arn"]}
+        logger.warning(
+            f"  Connection points to {current_arn}; recreating for {target_arn}"
+        )
+        # UpdateConnection cannot change dataSource ARN — unlink from Agent
+        # Context first, then delete + recreate.
+        ac = find_agent_context_by_name(AGENT_CONTEXT_NAME)
+        if ac:
+            ac_full = context.get_agent_context(agentContextId=ac["id"])
+            unlink_ids = {
+                x
+                for x in (conn.get("id"), conn.get("arn"))
+                if x
+            }
+            kept = []
+            for m in ac_full.get("connectionMappings") or []:
+                mid = m.get("connectionId") or ""
+                if mid in unlink_ids or mid.endswith(f"/{conn['id']}"):
+                    continue
+                # UpdateAgentContext expects short connection ids.
+                short_id = mid.rsplit("/", 1)[-1] if "/" in mid else mid
+                kept.append(
+                    {
+                        "connectionId": short_id,
+                        "ontologyMappings": m.get("ontologyMappings") or [],
+                        **(
+                            {"pathSegments": m["pathSegments"]}
+                            if m.get("pathSegments")
+                            else {}
+                        ),
+                    }
+                )
+            if not kept:
+                glue = find_connection_by_name(GLUE_CONNECTION_NAME)
+                if glue:
+                    kept = [
+                        {
+                            "connectionId": glue["id"],
+                            "ontologyMappings": [
+                                {"ontologyId": DATA_ONTOLOGY_ARN}
+                            ],
+                            "pathSegments": [
+                                {
+                                    "level": "glueDatabase",
+                                    "id": "businfo",
+                                }
+                            ],
+                        }
+                    ]
+            logger.info("  Unlinking KB connection from Agent Context")
+            context.update_agent_context(
+                agentContextId=ac["id"],
+                connectionMappings=kept,
+            )
+            wait_agent_context_active(ac["id"])
+        context.delete_connection(
+            connectionId=conn["id"], deletionMode="DELETE"
+        )
+        for _ in range(60):
+            if not find_connection_by_name(KB_CONNECTION_NAME):
+                break
+            time.sleep(5)
 
     resp = context.create_connection(
         name=KB_CONNECTION_NAME,
         dataSource={
             "type": "BEDROCK_KNOWLEDGE_BASE",
-            "location": {"arn": kb["knowledge_base_arn"]},
+            "location": {"arn": target_arn},
         },
         accessConfig={"iamRole": {"roleArn": roles["kb_access_role_arn"]}},
         ingestionConfig={"roleArn": roles["kb_ingestion_role_arn"]},
@@ -641,39 +749,68 @@ def create_kb_connection(roles: Dict[str, str], kb: Dict[str, str]) -> Dict[str,
     return {"connection_id": conn["id"], "connection_arn": conn["arn"]}
 
 
+def _agent_context_mappings(
+    glue_conn: Dict[str, str],
+    kb_conn: Dict[str, str],
+    bus: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    return [
+        {
+            "connectionId": glue_conn["connection_id"],
+            "ontologyMappings": [{"ontologyId": DATA_ONTOLOGY_ARN}],
+            "pathSegments": [
+                {"level": "glueDatabase", "id": bus["glue_database"]},
+            ],
+        },
+        {
+            "connectionId": kb_conn["connection_id"],
+            "ontologyMappings": [
+                {"ontologyId": ENTERPRISE_ONTOLOGY_ARN},
+                {"ontologyId": BUSINESS_PROCESS_ONTOLOGY_ARN},
+            ],
+        },
+    ]
+
+
 def create_agent_context(
     glue_conn: Dict[str, str],
     kb_conn: Dict[str, str],
     bus: Dict[str, str],
 ) -> Dict[str, str]:
     logger.info("[5/7] Creating Agent Context")
+    mappings = _agent_context_mappings(glue_conn, kb_conn, bus)
     existing = find_agent_context_by_name(AGENT_CONTEXT_NAME)
     if existing:
         ac = wait_agent_context_active(existing["id"])
-        logger.info(f"  ✓ Reusing Agent Context: {ac['id']}")
+        ac_full = context.get_agent_context(agentContextId=ac["id"])
+        mapped_short = set()
+        for m in ac_full.get("connectionMappings") or []:
+            mid = m.get("connectionId") or ""
+            mapped_short.add(mid.rsplit("/", 1)[-1] if "/" in mid else mid)
+        needed = {glue_conn["connection_id"], kb_conn["connection_id"]}
+        if needed.issubset(mapped_short):
+            logger.info(f"  ✓ Reusing Agent Context: {ac['id']}")
+            return {"agent_context_id": ac["id"], "agent_context_arn": ac["arn"]}
+        logger.info("  Updating Agent Context connection mappings")
+        context.update_agent_context(
+            agentContextId=ac["id"],
+            description=(
+                f"Agent Context for {MANAGED_KB_NAME} documents "
+                "+ businfo Glue analytics data"
+            ),
+            connectionMappings=mappings,
+        )
+        ac = wait_agent_context_active(ac["id"])
+        logger.info(f"  ✓ Agent Context updated: {ac['id']}")
         return {"agent_context_id": ac["id"], "agent_context_arn": ac["arn"]}
 
     resp = context.create_agent_context(
         name=AGENT_CONTEXT_NAME,
         description=(
-            "Agent Context for rag-managed-kb documents + businfo Glue analytics data"
+            f"Agent Context for {MANAGED_KB_NAME} documents "
+            "+ businfo Glue analytics data"
         ),
-        connectionMappings=[
-            {
-                "connectionId": glue_conn["connection_id"],
-                "ontologyMappings": [{"ontologyId": DATA_ONTOLOGY_ARN}],
-                "pathSegments": [
-                    {"level": "glueDatabase", "id": bus["glue_database"]},
-                ],
-            },
-            {
-                "connectionId": kb_conn["connection_id"],
-                "ontologyMappings": [
-                    {"ontologyId": ENTERPRISE_ONTOLOGY_ARN},
-                    {"ontologyId": BUSINESS_PROCESS_ONTOLOGY_ARN},
-                ],
-            },
-        ],
+        connectionMappings=mappings,
     )
     ac = wait_agent_context_active(resp["id"])
     logger.info(f"  ✓ Agent Context ACTIVE: {ac['id']}")

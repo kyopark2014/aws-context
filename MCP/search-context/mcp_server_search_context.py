@@ -170,11 +170,15 @@ def context_agentic_retrieve(
     High-level natural-language retrieval (AgenticRetrieve).
 
     Searches the graph and Managed KB. Tool result JSON leads with
-    citations + retrievedContext (for UI), then answer.
+    sources (for groundness / UI Reference) + citations + retrievedContext,
+    then answer.
 
     message: user question in Korean or English
     session_id: optional session continuity id
-    return: JSON {citationCount, retrievedCount, citations, retrievedContext, answer}
+    return: JSON {sources[{documentId,title,uri,url,original_url,content}],
+      sourceCount, citationCount, retrievedCount, citations, retrievedContext,
+      answer}. original_url is the uploaded source s3:// URI when KB metadata
+      includes it.
     """
     try:
         if not (message or "").strip():

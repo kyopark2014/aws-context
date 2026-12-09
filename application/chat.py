@@ -1490,10 +1490,189 @@ sharing_url = config["sharing_url"] if "sharing_url" in config else None
 s3_prefix = "docs"
 capture_prefix = "captures"
 
+
+def _s3_or_http_to_sharing_url(uri: str | None) -> str | None:
+    """Prefer CloudFront/sharing_url for s3:// document ids used in Context citations."""
+    if not uri or not isinstance(uri, str):
+        return None
+    u = uri.strip()
+    if u.startswith("http://") or u.startswith("https://"):
+        return u
+    if not u.startswith("s3://"):
+        return None
+    rest = u[5:]
+    slash = rest.find("/")
+    if slash < 0:
+        return None
+    key = rest[slash + 1 :]
+    base = (sharing_url or path or "").rstrip("/")
+    if not base:
+        return None
+    parts = [parse.quote(p, safe="") for p in key.split("/")]
+    return f"{base}/{'/'.join(parts)}"
+
+
+def _title_from_doc_id(document_id: str | None) -> str:
+    if not document_id:
+        return "Document"
+    name = str(document_id).rstrip("/").split("/")[-1] or "Document"
+    for suffix in (".md.metadata.json", ".metadata.json"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _unwrap_mcp_tool_json(tool_content):
+    """MCP tool results may be a JSON string or ``[{type:text,text:json}]``."""
+    if isinstance(tool_content, dict):
+        return tool_content
+    if isinstance(tool_content, list):
+        for item in tool_content:
+            if isinstance(item, dict) and item.get("type") == "text" and "text" in item:
+                try:
+                    parsed = json.loads(item["text"])
+                    if isinstance(parsed, dict):
+                        return parsed
+                except (json.JSONDecodeError, TypeError):
+                    continue
+        return None
+    if isinstance(tool_content, str):
+        try:
+            parsed = json.loads(tool_content)
+            return parsed if isinstance(parsed, dict) else None
+        except (json.JSONDecodeError, TypeError):
+            return None
+    return None
+
+
+def _is_junk_reference_snippet(text: str | None) -> bool:
+    """Skip Bedrock extracted-text URL blobs in Reference snippets."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    lower = t.lower()
+    if "fmkb-ing-extracted-text" in lower:
+        return True
+    first = t.split("\n", 1)[0].strip()
+    if first.startswith(("http://", "https://")) and (
+        "amazonaws.com" in first or len(first) > 180
+    ):
+        return True
+    return False
+
+
+def _references_from_context_payload(payload: dict) -> list:
+    """Build UI Reference rows from search-context / use-context style payloads.
+
+    Main link uses the retrieved document (markdown) URL. When ``original_url``
+    is present it is converted ``s3://…`` → CloudFront and stored for
+    ``[원본 문서](…)`` at the end of the Reference line.
+    """
+    refs: list = []
+    seen: set[str] = set()
+
+    def _add(
+        *,
+        document_id: str | None = None,
+        url: str | None = None,
+        original_url: str | None = None,
+        title: str | None = None,
+        text: str = "",
+    ) -> None:
+        href = (url or "").strip() or _s3_or_http_to_sharing_url(document_id) or (
+            document_id or ""
+        ).strip()
+        if not href:
+            return
+        key = href
+        if key in seen:
+            return
+        seen.add(key)
+
+        original_href = None
+        if isinstance(original_url, str) and original_url.strip():
+            original_href = (
+                _s3_or_http_to_sharing_url(original_url.strip())
+                or original_url.strip()
+            )
+            # Avoid duplicating the same link as both main + original.
+            if original_href.rstrip("/") == href.rstrip("/"):
+                original_href = None
+
+        snippet = ""
+        if not _is_junk_reference_snippet(text):
+            snippet = " ".join(str(text or "").replace("\n", " ").split())
+            if len(snippet) > 200:
+                snippet = snippet[:200] + "..."
+
+        entry = {
+            "url": href,
+            "title": title or _title_from_doc_id(document_id or href),
+            "content": snippet,
+        }
+        if original_href:
+            entry["original_url"] = original_href
+        refs.append(entry)
+
+    for src in payload.get("sources") or []:
+        if not isinstance(src, dict):
+            continue
+        _add(
+            document_id=src.get("documentId") or src.get("uri"),
+            url=src.get("url"),
+            original_url=src.get("original_url"),
+            title=src.get("title"),
+            text=src.get("content") or src.get("text") or "",
+        )
+
+    for item in payload.get("retrievedContext") or payload.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        _add(
+            document_id=item.get("documentId") or item.get("uri"),
+            url=item.get("url"),
+            original_url=item.get("original_url"),
+            title=item.get("title"),
+            text=item.get("text") or item.get("content") or "",
+        )
+
+    for cite in payload.get("citations") or []:
+        if not isinstance(cite, dict):
+            continue
+        for ref in cite.get("references") or []:
+            if not isinstance(ref, dict):
+                continue
+            _add(
+                document_id=ref.get("documentId") or ref.get("uri"),
+                original_url=ref.get("original_url"),
+            )
+
+    return refs
+
+
 def get_tool_info(tool_name, tool_content):
     tool_references = []    
     urls = []
     content = ""
+
+    # search-context / use-context MCP — AgenticRetrieve + KB retrieve sources
+    if tool_name in (
+        "context_agentic_retrieve",
+        "context_kb_retrieve",
+        "context_search",
+    ):
+        payload = _unwrap_mcp_tool_json(tool_content)
+        if isinstance(payload, dict):
+            tool_references = _references_from_context_payload(payload)
+            for ref in tool_references:
+                if ref.get("url"):
+                    urls.append(ref["url"])
+            logger.info(
+                "context tool %s → %s reference(s)",
+                tool_name,
+                len(tool_references),
+            )
+        return content, urls, tool_references
     
     # Managed Knowledge Base
     if tool_name == "SearchIndexTool": 

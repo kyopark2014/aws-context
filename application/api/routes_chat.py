@@ -42,7 +42,48 @@ def _parse_tool_input(raw_input: str) -> Any:
     try:
         return json.loads(stripped)
     except json.JSONDecodeError:
+        # Python dict/list repr from f"{args}" — best-effort via literal_eval.
+        try:
+            import ast
+
+            parsed = ast.literal_eval(stripped)
+            if isinstance(parsed, (dict, list)):
+                return parsed
+        except (ValueError, SyntaxError, MemoryError):
+            pass
         return raw_input
+
+
+def _skill_name_from_input(tool_name: str | None, tool_input: Any) -> str | None:
+    if tool_name != "get_skill_instructions":
+        return None
+
+    data: dict | None = None
+    raw = ""
+    if isinstance(tool_input, dict):
+        data = tool_input
+    elif isinstance(tool_input, str) and tool_input.strip():
+        raw = tool_input.strip()
+        parsed = _parse_tool_input(raw)
+        if isinstance(parsed, dict):
+            data = parsed
+
+    if data:
+        for key in ("skill_name", "skill", "name", "skillName"):
+            skill = data.get(key)
+            if isinstance(skill, str) and skill.strip():
+                return skill.strip()
+        plugin = data.get("plugin_name") or data.get("pluginName")
+        if isinstance(plugin, str) and plugin.strip() and plugin.strip() != "base":
+            return plugin.strip()
+
+    if raw:
+        match = re.search(
+            r'"(?:skill_name|skillName|skill)"\s*:\s*"([^"]+)"', raw
+        )
+        if match and match.group(1).strip():
+            return match.group(1).strip()
+    return None
 
 
 class ChatRequest(BaseModel):
@@ -133,11 +174,36 @@ def _upsert_tool_event(tool_events: list[dict[str, Any]], mapped: dict[str, Any]
         tool_events.append(mapped)
         return
 
+    def _input_is_usable(value: Any) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, dict):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return False
+            try:
+                parsed = json.loads(text)
+                return isinstance(parsed, dict) and bool(parsed)
+            except (json.JSONDecodeError, TypeError):
+                return False
+        return True
+
     if mapped["type"] in ("tool", "tool_result"):
         tool_use_id = mapped.get("toolUseId")
         for i, existing in enumerate(tool_events):
             if existing.get("type") == mapped["type"] and existing.get("toolUseId") == tool_use_id:
-                tool_events[i] = mapped
+                merged = {
+                    **existing,
+                    **mapped,
+                    "skillName": mapped.get("skillName") or existing.get("skillName"),
+                    "mcpServer": mapped.get("mcpServer") or existing.get("mcpServer"),
+                }
+                # Keep prior input when the new one is empty/corrupt interleaved JSON.
+                if not _input_is_usable(mapped.get("input")) and existing.get("input"):
+                    merged["input"] = existing["input"]
+                tool_events[i] = merged
                 return
         if mapped["type"] == "tool":
             tool_name = mapped.get("tool")
@@ -146,9 +212,22 @@ def _upsert_tool_event(tool_events: list[dict[str, Any]], mapped: dict[str, Any]
                     existing = tool_events[i]
                     if existing.get("type") == "tool" and existing.get("tool") == tool_name:
                         if mapped.get("toolUseId") and mapped["toolUseId"] != tool_name:
-                            tool_events[i] = mapped
+                            tool_events[i] = {
+                                **mapped,
+                                "skillName": mapped.get("skillName")
+                                or existing.get("skillName"),
+                                "mcpServer": mapped.get("mcpServer")
+                                or existing.get("mcpServer"),
+                            }
                         else:
-                            tool_events[i] = {**existing, **mapped}
+                            tool_events[i] = {
+                                **existing,
+                                **mapped,
+                                "skillName": mapped.get("skillName")
+                                or existing.get("skillName"),
+                                "mcpServer": mapped.get("mcpServer")
+                                or existing.get("mcpServer"),
+                            }
                         return
     tool_events.append(mapped)
 
@@ -163,9 +242,16 @@ def _track_tool_event(
     tool_use_id = mapped.get("toolUseId")
 
     if mapped["type"] == "tool":
+        if not mapped.get("skillName"):
+            skill = _skill_name_from_input(mapped.get("tool"), mapped.get("input"))
+            if skill:
+                mapped = {**mapped, "skillName": skill}
+                events_to_emit[-1] = mapped
         tool_meta[tool_use_id] = {
             "tool": mapped.get("tool"),
             "input": mapped.get("input", {}),
+            "mcpServer": mapped.get("mcpServer"),
+            "skillName": mapped.get("skillName"),
         }
         _upsert_tool_event(tool_events, mapped)
         return events_to_emit
@@ -182,11 +268,19 @@ def _track_tool_event(
                 "tool": meta.get("tool", "unknown"),
                 "input": meta.get("input", {}),
                 "toolUseId": tool_use_id,
+                "mcpServer": meta.get("mcpServer"),
+                "skillName": meta.get("skillName"),
             }
             _upsert_tool_event(tool_events, tool_event)
             events_to_emit.insert(0, tool_event)
         if meta.get("tool"):
             mapped = {**mapped, "tool": meta["tool"]}
+            events_to_emit[-1] = mapped
+        if "mcpServer" not in mapped and meta.get("mcpServer"):
+            mapped = {**mapped, "mcpServer": meta["mcpServer"]}
+            events_to_emit[-1] = mapped
+        if "skillName" not in mapped and meta.get("skillName"):
+            mapped = {**mapped, "skillName": meta["skillName"]}
             events_to_emit[-1] = mapped
         _upsert_tool_event(tool_events, mapped)
         return events_to_emit
@@ -219,19 +313,36 @@ def _map_sink_event(event: dict[str, Any]) -> dict[str, Any] | None:
         if tool_match:
             tool_name = tool_match.group(1)
             tool_input = _parse_tool_input(tool_match.group(2))
-            return {
+            mapped = {
                 "type": "tool",
                 "tool": tool_name,
                 "input": tool_input,
-                "toolUseId": _normalize_tool_use_id(event.get("toolUseId", tool_name)),
+                "toolUseId": _normalize_tool_use_id(
+                    event.get("toolUseId", tool_name)
+                ),
             }
+            if event.get("mcpServer"):
+                mapped["mcpServer"] = event["mcpServer"]
+            skill_name = event.get("skillName") or _skill_name_from_input(
+                tool_name, tool_input
+            )
+            if skill_name:
+                mapped["skillName"] = skill_name
+            return mapped
         result_match = _TOOL_RESULT_RE.match(str(data))
         if result_match:
-            return {
+            mapped = {
                 "type": "tool_result",
                 "toolUseId": _normalize_tool_use_id(event.get("toolUseId", "")),
                 "data": result_match.group(1),
             }
+            if event.get("tool"):
+                mapped["tool"] = event["tool"]
+            if event.get("mcpServer"):
+                mapped["mcpServer"] = event["mcpServer"]
+            if event.get("skillName"):
+                mapped["skillName"] = event["skillName"]
+            return mapped
         return {"type": "info", "data": data}
 
     return event

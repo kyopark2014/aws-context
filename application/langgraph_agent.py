@@ -1,6 +1,8 @@
 import logging
 import sys
 import os
+import re
+import json
 import subprocess
 import traceback
 import utils
@@ -56,7 +58,127 @@ s3_prefix = "docs"
 capture_prefix = "captures"
 
 s3_bucket = config.get("s3_bucket")
-        
+
+# tool name → MCP server name (for UI labels like ``Tools: foo (search-context)``)
+mcp_tool_servers: dict[str, str] = {}
+# toolUseId → skill name (survive streaming partial JSON / result notify)
+_skill_name_by_tool_use_id: dict[str, str] = {}
+
+
+def _skill_name_from_args(tool_name: str, args: object) -> str | None:
+    """Extract skill label for UI from get_skill_instructions args."""
+    if tool_name != "get_skill_instructions":
+        return None
+
+    data: dict | None = None
+    raw = ""
+    if isinstance(args, dict):
+        data = args
+    elif isinstance(args, str) and args.strip():
+        raw = args.strip()
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except (json.JSONDecodeError, TypeError):
+            try:
+                import ast
+
+                parsed = ast.literal_eval(raw)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except (ValueError, SyntaxError, MemoryError):
+                data = None
+
+    if data:
+        for key in ("skill_name", "skill", "name", "skillName"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        # Models sometimes put the skill id in plugin_name (not "base").
+        plugin = data.get("plugin_name") or data.get("pluginName")
+        if isinstance(plugin, str) and plugin.strip() and plugin.strip() != "base":
+            return plugin.strip()
+
+    # Partial streaming JSON: pull skill_name before the object is complete.
+    if raw:
+        match = re.search(
+            r'"(?:skill_name|skillName|skill)"\s*:\s*"([^"]+)"', raw
+        )
+        if match and match.group(1).strip():
+            return match.group(1).strip()
+        match = re.search(r'"(?:plugin_name|pluginName)"\s*:\s*"([^"]+)"', raw)
+        if match and match.group(1).strip() and match.group(1).strip() != "base":
+            return match.group(1).strip()
+    return None
+
+
+def _format_tool_input_for_notify(args: object) -> str:
+    if isinstance(args, (dict, list)):
+        try:
+            return json.dumps(args, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return str(args)
+    if args is None:
+        return "{}"
+    return str(args)
+
+
+def _notify_tool_input(
+    notification_queue,
+    tool_use_id: str,
+    tool_name: str,
+    args: object,
+) -> None:
+    if notification_queue is None or not tool_use_id or not tool_name:
+        return
+    notification_queue.register_tool(tool_use_id, tool_name)
+    mcp_server = mcp_tool_servers.get(tool_name)
+    skill_name = _skill_name_from_args(tool_name, args)
+    if skill_name:
+        _skill_name_by_tool_use_id[tool_use_id] = skill_name
+    else:
+        skill_name = _skill_name_by_tool_use_id.get(tool_use_id)
+    notification_queue.tool_update(
+        tool_use_id,
+        f"Tool: {tool_name}, Input: {_format_tool_input_for_notify(args)}",
+        mcp_server=mcp_server,
+        skill_name=skill_name,
+    )
+
+
+def _notify_tool_result(
+    notification_queue,
+    tool_use_id: str,
+    tool_name: str,
+    tool_result: object,
+    *,
+    args: object | None = None,
+) -> None:
+    if notification_queue is None or not tool_use_id:
+        return
+    mcp_server = mcp_tool_servers.get(tool_name) if tool_name else None
+    skill_name = _skill_name_from_args(tool_name, args or {})
+    if skill_name:
+        _skill_name_by_tool_use_id[tool_use_id] = skill_name
+    else:
+        skill_name = _skill_name_by_tool_use_id.get(tool_use_id)
+    stream_result = tool_result
+    if tool_name == "get_skill_instructions":
+        stream_result = (
+            f"{skill_name} 지침을 로드했습니다."
+            if skill_name
+            else "스킬 지침을 로드했습니다."
+        )
+    notification_queue.tool_update(
+        f"{tool_use_id}:result",
+        f"Tool Result: {stream_result}",
+        tool=tool_name or None,
+        mcp_server=mcp_server,
+        skill_name=skill_name,
+    )
+
+
 def s3_uri_to_console_url(uri: str, region: str) -> str:
     """Open the object in the AWS S3 console (when sharing_url is not configured)."""
     if not uri or not uri.startswith("s3://"):
@@ -944,16 +1066,19 @@ async def should_continue(state: State, config) -> Literal["continue", "end"]:
 
         logger.info(f"tool_name: {tool_name}, tool_args: {tool_args}")
 
-        # OpenAI Responses API may not stream Claude-style tool_use chunks;
-        # ensure tool name/args still appear in the UI notification.
+        # Always (re)notify with complete tool_calls args so skillName/mcp labels
+        # land even when streaming only registered the tool name early.
         if notification_queue is not None and chat.debug_mode == "Enable":
             for tc in last_message.tool_calls:
                 tid = tc.get("id", "")
                 tname = tc.get("name", "")
                 targs = tc.get("args", {})
-                if tid and tname and not notification_queue.get_tool_name(tid):
-                    notification_queue.register_tool(tid, tname)
-                    notification_queue.tool_update(tid, f"Tool: {tname}, Input: {targs}")
+                if tid and tname:
+                    if isinstance(targs, dict) and targs:
+                        chat.tool_input_list[tid] = json.dumps(
+                            targs, ensure_ascii=False
+                        )
+                    _notify_tool_input(notification_queue, tid, tname, targs)
 
         return "continue"
     else:
@@ -1125,6 +1250,8 @@ async def create_agent(
             params["env"] = env
             logger.info("%s MCP RAG_USER_ID=%s", server_name, session_user_id)
 
+    global mcp_tool_servers
+    mcp_tool_servers = {}
     try:
         mcp_tools = []
         for server_name, params in server_params.items():
@@ -1132,6 +1259,8 @@ async def create_agent(
                 async with MCPAdapter({"mcpServers": {server_name: params}}) as adapter:
                     logger.info(f"MCP client is initialized successfully")
                     _tools = await adapter.list_tools()
+                for t in _tools:
+                    mcp_tool_servers[t.name] = server_name
                 mcp_tools.extend(_tools)
             except Exception as _mcp_err:
                 logger.error(f"Failed to load MCP server '{server_name}': {_mcp_err}")
@@ -1288,6 +1417,11 @@ async def run_langgraph_agent(
     prior_tool_call_ids = set()
     if history_mode == "Enable":
         prior_tool_call_ids = await _prior_tool_call_ids(app, config)
+
+    # Bedrock often streams BOTH content partial_json AND tool_call_chunks.
+    # Accumulating both into tool_input_list corrupts args (interleaved JSON) and
+    # drops skillName labels. Prefer one source per toolUseId.
+    partial_json_tool_ids: set[str] = set()
             
     result = ""
     tool_used = False  # Track if tool was used
@@ -1322,17 +1456,39 @@ async def run_langgraph_agent(
                                 logger.info(f"tool_name: {tool_name}, toolUseId: {toolUseId}")
                                 if queue:
                                     queue.register_tool(toolUseId, tool_name)
-                                                                    
+
+                            # Bedrock may send a complete input dict (skip empty {}).
+                            if "input" in content_item and content_item.get("input") is not None:
+                                input_val = content_item.get("input")
+                                if isinstance(input_val, dict) and input_val:
+                                    chat.tool_input_list[toolUseId] = json.dumps(
+                                        input_val, ensure_ascii=False
+                                    )
+                                    if queue:
+                                        _notify_tool_input(
+                                            queue, toolUseId, tool_name, input_val
+                                        )
+
                             if 'partial_json' in content_item:
                                 partial_json = content_item.get('partial_json', '')
-                                
+                                if toolUseId:
+                                    partial_json_tool_ids.add(toolUseId)
                                 if toolUseId not in chat.tool_input_list:
                                     chat.tool_input_list[toolUseId] = ""                                
                                 chat.tool_input_list[toolUseId] += partial_json
                                 input = chat.tool_input_list[toolUseId]
 
-                                if queue:
-                                    queue.tool_update(toolUseId, f"Tool: {tool_name}, Input: {input}")
+                                if queue and input:
+                                    # Prefer parsed dict so skillName is on the SSE event.
+                                    try:
+                                        parsed_input = json.loads(input)
+                                        _notify_tool_input(
+                                            queue, toolUseId, tool_name, parsed_input
+                                        )
+                                    except (json.JSONDecodeError, TypeError):
+                                        _notify_tool_input(
+                                            queue, toolUseId, tool_name, input
+                                        )
 
                         elif content_item.get('type') == 'function_call':
                             # OpenAI Responses API: function_call blocks instead of tool_use
@@ -1351,10 +1507,19 @@ async def run_langgraph_agent(
                                     arguments = str(arguments)
                                 chat.tool_input_list[toolUseId] = arguments
                                 input = chat.tool_input_list[toolUseId]
-                                if queue:
-                                    queue.tool_update(toolUseId, f"Tool: {tool_name}, Input: {input}")
+                                if queue and input:
+                                    try:
+                                        parsed_input = json.loads(input)
+                                        _notify_tool_input(
+                                            queue, toolUseId, tool_name, parsed_input
+                                        )
+                                    except (json.JSONDecodeError, TypeError):
+                                        _notify_tool_input(
+                                            queue, toolUseId, tool_name, input
+                                        )
                         
-            # OpenAI streaming may deliver tool calls via tool_call_chunks
+            # OpenAI / Bedrock may also mirror args on tool_call_chunks.
+            # Skip when partial_json already owns this toolUseId (avoids interleaved JSON).
             tool_call_chunks = getattr(message, "tool_call_chunks", None) or []
             for tc in tool_call_chunks:
                 tid = tc.get("id") or toolUseId
@@ -1365,6 +1530,8 @@ async def run_langgraph_agent(
                     logger.info(f"tool_name: {tool_name}, toolUseId: {toolUseId}")
                     if queue:
                         queue.register_tool(toolUseId, tool_name)
+                if toolUseId and toolUseId in partial_json_tool_ids:
+                    continue
                 args_delta = tc.get("args")
                 if args_delta is not None and toolUseId:
                     if toolUseId not in chat.tool_input_list:
@@ -1374,20 +1541,25 @@ async def run_langgraph_agent(
                     elif args_delta:
                         chat.tool_input_list[toolUseId] = str(args_delta)
                     if queue:
-                        queue.tool_update(
-                            toolUseId,
-                            f"Tool: {tool_name}, Input: {chat.tool_input_list[toolUseId]}",
+                        _notify_tool_input(
+                            queue, toolUseId, tool_name, chat.tool_input_list[toolUseId]
                         )
 
-            # Fallback: completed tool_calls on a chunk (no tool_use/function_call content)
-            if not tool_call_chunks and getattr(message, "tool_calls", None):
+            # Completed tool_calls win — overwrite any partial/corrupted accumulator.
+            if getattr(message, "tool_calls", None):
                 for tc in message.tool_calls:
                     tid = tc.get("id", "")
                     tname = tc.get("name", "")
                     targs = tc.get("args", {})
-                    if tid and tname and queue:
-                        queue.register_tool(tid, tname)
-                        queue.tool_update(tid, f"Tool: {tname}, Input: {targs}")
+                    if not (tid and tname and queue):
+                        continue
+                    if isinstance(targs, dict) and targs:
+                        chat.tool_input_list[tid] = json.dumps(
+                            targs, ensure_ascii=False
+                        )
+                        _notify_tool_input(queue, tid, tname, targs)
+                    elif not tool_call_chunks:
+                        _notify_tool_input(queue, tid, tname, targs)
 
         elif isinstance(stream[0], ToolMessage):
             message = stream[0]
@@ -1400,8 +1572,29 @@ async def run_langgraph_agent(
             toolResult = message.content
             toolUseId = message.tool_call_id
             logger.info(f"toolResult: {toolResult}, toolUseId: {toolUseId}")
-            if chat.debug_mode == "Enable":
-                chat.add_notification(notification_queue, f"Tool Result: {toolResult}")
+            if chat.debug_mode == "Enable" and notification_queue is not None:
+                raw_args = chat.tool_input_list.get(toolUseId, {})
+                try:
+                    parsed_args = (
+                        json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    )
+                except (json.JSONDecodeError, TypeError):
+                    parsed_args = raw_args
+                # Ensure the tool-input card has skillName before the result card.
+                if toolUseId and (tool_name or ""):
+                    _notify_tool_input(
+                        notification_queue,
+                        toolUseId,
+                        tool_name or "",
+                        parsed_args if parsed_args else raw_args,
+                    )
+                _notify_tool_result(
+                    notification_queue,
+                    toolUseId,
+                    tool_name or "",
+                    toolResult,
+                    args=parsed_args,
+                )
             tool_used = True
             
             tool_content, tool_urls, refs = chat.get_tool_info(tool_name, toolResult)
@@ -1441,12 +1634,19 @@ async def run_langgraph_agent(
     if references:
         ref = "\n\n### Reference\n"
         for i, reference in enumerate(references):
-            page_content = reference['content'][:200].replace("\n", "")
+            raw_content = (reference.get("content") or "").replace("\n", "")
+            page_content = raw_content[:200]
             page = reference.get("page")
             page_part = f", page {page}" if page not in (None, "") else ""
             ref_from = reference.get("from")
             from_part = f", {ref_from}" if ref_from in ("vector", "lexical") else ""
-            ref += f"{i+1}. [{reference['title']}]({reference['url']}){page_part}{from_part}, {page_content}...\n"
+            line = f"{i+1}. [{reference['title']}]({reference['url']}){page_part}{from_part}"
+            if page_content:
+                line += f", {page_content}..."
+            original = (reference.get("original_url") or "").strip()
+            if original:
+                line += f" [원본 문서]({original})"
+            ref += line + "\n"
         result += ref
     
     if notification_queue is not None and chat.debug_mode == "Enable":

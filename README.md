@@ -111,7 +111,7 @@ Managed KB·원본 `businfo` 파이프라인은 **이 프로젝트가 만들지 
 | ExecuteSql용 테이블 | `businfo_parquet` (비파티션 Parquet 스냅샷) |
 | businfo S3 | `s3://businfo-262976740991-us-west-2/businfo/` |
 | parquet S3 | `s3://businfo-262976740991-us-west-2/businfo_parquet/` |
-| Docs S3 (재사용) | `s3://storage-for-rag-project-262976740991-us-west-2/docs/rag-managed-kb/` |
+| Docs S3 | `s3://storage-for-aws-context-262976740991-us-west-2/` |
 | CloudFront (재사용) | `E3JDPI9KDXGKCH` (`https://d2o5dvd6brbwot.cloudfront.net`) |
 | Ontologies | `data` (Glue) · `enterprise` + `business-process` (KB) |
 | search-context MCP | AgentCore Runtime `search_context` + ECR `search_context` |

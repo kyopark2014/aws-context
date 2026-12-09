@@ -44,15 +44,45 @@ function formatToolPayload(data: string | undefined): string {
   }
 }
 
+function inputAsRecord(input: unknown): Record<string, unknown> | undefined {
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    return input as Record<string, unknown>;
+  }
+  if (typeof input !== "string" || !input.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(input) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    const match = input.match(/"(?:skill_name|skillName|skill)"\s*:\s*"([^"]+)"/);
+    if (match?.[1]?.trim()) return { skill_name: match[1].trim() };
+  }
+  return undefined;
+}
+
 /** Prefer explicit skillName, then fall back to get_skill_instructions input. */
 function skillNameFromEvent(event: ToolEvent): string | undefined {
   if (event.skillName) return event.skillName;
   if (event.tool !== "get_skill_instructions") return undefined;
-  const input = event.input;
-  if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
-  const skillName = (input as Record<string, unknown>)["skill_name"];
-  if (typeof skillName === "string" && skillName.trim()) return skillName.trim();
+  const record = inputAsRecord(event.input);
+  if (!record) return undefined;
+  for (const key of ["skill_name", "skill", "name", "skillName"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  const plugin = record.plugin_name ?? record.pluginName;
+  if (typeof plugin === "string" && plugin.trim() && plugin.trim() !== "base") {
+    return plugin.trim();
+  }
   return undefined;
+}
+
+/** Hide SKILL.md bodies in the UI; the model still receives the full ToolMessage. */
+function formatSkillInstructionsResult(skillName?: string): string {
+  return skillName
+    ? `${skillName} 지침을 로드했습니다.`
+    : "스킬 지침을 로드했습니다.";
 }
 
 /** `Tools: {name}` or `Tools: {name} ({label})`. */
@@ -89,12 +119,16 @@ export function ToolCallCard({ event }: Props) {
     );
   }
   if (event.type === "tool_result") {
+    const payload =
+      event.tool === "get_skill_instructions"
+        ? formatSkillInstructionsResult(skillName)
+        : formatToolPayload(event.data);
     return (
       <details className="tool-card">
         <summary>
           {formatToolResultLabel(event.tool, event.mcpServer, skillName)}
         </summary>
-        <pre>{formatToolPayload(event.data)}</pre>
+        <pre>{payload}</pre>
       </details>
     );
   }

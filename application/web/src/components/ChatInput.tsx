@@ -13,10 +13,22 @@ import {
   isImageFile,
   collectClipboardImages,
   useFileUpload,
+  type LoadedFile,
 } from "../hooks/useFileUpload";
+import {
+  consumePendingLoadFile,
+  DOCUMENTS_ATTACH_FILE_EVENT,
+} from "../pendingLoadFile";
 
 import type { ToolEvent } from "../types";
 import { AgentActivityStrip } from "./AgentActivityStrip";
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 interface QueuedMessage {
   id: string;
   text: string;
@@ -84,18 +96,36 @@ export function ChatInput({
     uploading,
     uploadError,
     attachments,
+    loadedFiles,
     dragOver,
     isUploading,
     clearUploadError,
     uploadImageFiles,
     uploadRagFile,
+    attachExistingFile,
     removeAttachment,
+    removeLoadedFile,
     clearAttachments,
     onDragEnter,
     onDragOver,
     onDragLeave,
     onDrop,
   } = useFileUpload({ disabled });
+
+  // Documents 「복사」 → attach md chip immediately.
+  useEffect(() => {
+    function onAttach(e: Event) {
+      const detail = (e as CustomEvent<LoadedFile>).detail;
+      if (!detail) return;
+      attachExistingFile(detail);
+    }
+    window.addEventListener(DOCUMENTS_ATTACH_FILE_EVENT, onAttach);
+    const pending = consumePendingLoadFile();
+    if (pending) attachExistingFile(pending);
+    return () => {
+      window.removeEventListener(DOCUMENTS_ATTACH_FILE_EVENT, onAttach);
+    };
+  }, [attachExistingFile]);
 
   function adjustInputHeight() {
     const el = textareaRef.current;
@@ -154,7 +184,10 @@ export function ChatInput({
 
   function submit(textOverride?: string) {
     const text = (textOverride ?? value).trim();
-    const files = attachments.map((item) => item.url);
+    const files = [
+      ...attachments.map((item) => item.url),
+      ...loadedFiles.map((item) => item.path),
+    ];
     if ((!text && files.length === 0) || disabled || uploading) return;
     onSend(text, files);
     setValue("");
@@ -236,7 +269,10 @@ export function ChatInput({
 
   const inputDisabled = disabled || uploading;
   const canSend =
-    !inputDisabled && (value.trim().length > 0 || attachments.length > 0);
+    !inputDisabled &&
+    (value.trim().length > 0 ||
+      attachments.length > 0 ||
+      loadedFiles.length > 0);
   const showInputSteer = queuedMessages.length > 0 && canSend;
 
   function onLeftButtonClick() {
@@ -459,6 +495,84 @@ export function ChatInput({
           tabIndex={-1}
           aria-hidden="true"
         />
+        {loadedFiles.length > 0 && (
+          <div className="chat-loaded-files" aria-label="첨부 문서">
+            {loadedFiles.map((item) => (
+              <div key={item.path} className="chat-loaded-file" title={item.path}>
+                {item.viewUrl ? (
+                  <a
+                    className="chat-loaded-file-open"
+                    href={item.viewUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={`${item.name}\n클릭하여 새 탭에서 열기`}
+                  >
+                    <span className="chat-loaded-file-icon" aria-hidden="true">
+                      <svg width="14" height="14" viewBox="0 0 16 16">
+                        <path
+                          d="M4 2.5h5.5L12 5v8.5a.5.5 0 0 1-.5.5H4a.5.5 0 0 1-.5-.5v-11a.5.5 0 0 1 .5-.5Z"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.2"
+                        />
+                        <path
+                          d="M9.5 2.5V5H12"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.2"
+                        />
+                      </svg>
+                    </span>
+                    <span className="chat-loaded-file-meta">
+                      <span className="chat-loaded-file-name">{item.name}</span>
+                      {item.size > 0 && (
+                        <span className="chat-loaded-file-size">
+                          {formatFileSize(item.size)}
+                        </span>
+                      )}
+                    </span>
+                  </a>
+                ) : (
+                  <span className="chat-loaded-file-open">
+                    <span className="chat-loaded-file-icon" aria-hidden="true">
+                      <svg width="14" height="14" viewBox="0 0 16 16">
+                        <path
+                          d="M4 2.5h5.5L12 5v8.5a.5.5 0 0 1-.5.5H4a.5.5 0 0 1-.5-.5v-11a.5.5 0 0 1 .5-.5Z"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.2"
+                        />
+                        <path
+                          d="M9.5 2.5V5H12"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.2"
+                        />
+                      </svg>
+                    </span>
+                    <span className="chat-loaded-file-meta">
+                      <span className="chat-loaded-file-name">{item.name}</span>
+                      {item.size > 0 && (
+                        <span className="chat-loaded-file-size">
+                          {formatFileSize(item.size)}
+                        </span>
+                      )}
+                    </span>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="chat-loaded-file-remove"
+                  aria-label={`${item.name} 제거`}
+                  onClick={() => removeLoadedFile(item.path)}
+                  disabled={inputDisabled}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         {attachments.length > 0 && (
           <div className="chat-attachments" aria-label="첨부 이미지">
             {attachments.map((item) => (

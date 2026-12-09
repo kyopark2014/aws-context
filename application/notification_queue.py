@@ -51,6 +51,7 @@ class QueueNotificationSink:
         tool_use_id: str,
         message: str,
         *,
+        tool: str | None = None,
         mcp_server: str | None = None,
         skill_name: str | None = None,
     ):
@@ -62,6 +63,8 @@ class QueueNotificationSink:
             "data": message,
             "toolUseId": tool_use_id,
         }
+        if tool:
+            payload["tool"] = tool
         if mcp_server:
             payload["mcpServer"] = mcp_server
         if skill_name:
