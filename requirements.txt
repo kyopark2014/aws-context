@@ -55,3 +55,4 @@ pdfplumber
 pymupdf
 tavily-python
 httpx2
+markdown>=3.5

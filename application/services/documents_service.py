@@ -11,7 +11,6 @@ Layout (local + S3)::
 
 from __future__ import annotations
 
-import html
 import json
 import logging
 import os
@@ -1093,15 +1092,7 @@ def resolve_markdown_path(user_id: str, filename: str) -> Path:
 
 
 def markdown_viewer_html(md_text: str, title: str) -> str:
-    # Lightweight HTML wrapper; escape body then preserve newlines.
-    body = html.escape(md_text)
-    body = body.replace("\n", "<br>\n")
-    safe_title = html.escape(title or "Markdown")
-    return (
-        "<!doctype html><html lang='ko'><head><meta charset='utf-8' />"
-        f"<title>{safe_title}</title>"
-        "<style>body{font-family:ui-sans-serif,system-ui,sans-serif;"
-        "max-width:900px;margin:24px auto;padding:0 16px;line-height:1.55;"
-        "color:#111;background:#fff} pre,code{font-family:ui-monospace,monospace}</style>"
-        f"</head><body><h1>{safe_title}</h1><article>{body}</article></body></html>"
-    )
+    """Render Documents markdown with the ob-note-style HTML viewer pipeline."""
+    from application.viewer_html import build_markdown_viewer_page
+
+    return build_markdown_viewer_page(title or "Markdown", md_text or "")
