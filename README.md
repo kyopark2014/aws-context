@@ -985,3 +985,9 @@ def summarize_conversation_segment(messages, *, prior_summary="", target_chars=.
 | 대화 압축 후 유지 | 최근 user ≤20k tok + summary | 동일 + **current-turn tail** (Bedrock용) |
 | Tool 출력 | ~10k tok, **head+tail**, 요약 없음 | **동일** |
 | History | compaction 시 세션 history 교체 가능 | checkpointer/UI **유지**, 모델 뷰만 압축 |
+
+## Context Graph
+
+아래와 같이 Glue와 Managed Knowledge Base의 검색시 Graph를 활용합니다.
+
+<img width="1057" height="691" alt="image" src="https://github.com/user-attachments/assets/ef66567f-cc95-4ac8-bde4-cb08867be112" />
