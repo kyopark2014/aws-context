@@ -164,7 +164,36 @@ def _nfc(value: str) -> str:
     return unicodedata.normalize("NFC", value or "")
 
 
+def decode_upload_filename(filename: str | None) -> str:
+    """Recover UTF-8 filenames mangled by multipart latin-1 decoding.
+
+    Some stacks decode ``Content-Disposition`` filename bytes as latin-1.
+    Re-encoding as latin-1 then decoding as UTF-8 restores Hangul names like
+    ``Entra ID 설정 가이드 (PDF).pdf`` (otherwise collapsed to ``Entra_ID_PDF.pdf``
+    by ASCII-only sanitizers).
+    """
+    raw = (filename or "").strip()
+    if not raw:
+        return ""
+    try:
+        fixed = raw.encode("latin-1").decode("utf-8")
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        return _nfc(raw)
+    if fixed != raw and (
+        any("\uac00" <= c <= "\ud7a3" for c in fixed)  # Hangul syllables
+        or sum(1 for c in fixed if ord(c) > 127) >= sum(1 for c in raw if ord(c) > 127)
+    ):
+        return _nfc(fixed)
+    return _nfc(raw)
+
+
 def sanitize_filename(filename: str, *, default: str = "upload.bin") -> str:
+    """Keep Unicode letters (Hangul) and common punctuation; NFC-normalize.
+
+    ASCII-only sanitizers turned ``Entra ID 설정 가이드 (PDF).pdf`` into
+    ``Entra_ID_PDF.pdf``. Call :func:`decode_upload_filename` first when the
+    name came from multipart ``UploadFile.filename``.
+    """
     name = _nfc(os.path.basename(filename or "").strip())
     # Hard-block path separators even if they somehow appear in the basename.
     name = name.replace("/", "_").replace("\\", "_").replace("\0", "")
@@ -178,6 +207,22 @@ def sanitize_filename(filename: str, *, default: str = "upload.bin") -> str:
     if not stem:
         stem = "upload"
     return f"{stem}{ext}" if ext else stem
+
+
+def content_disposition(file_name: str, *, disposition: str = "attachment") -> str:
+    """RFC 5987 Content-Disposition so Hangul names survive downloads."""
+    raw = (file_name or "download").replace('"', "").replace("\r", "").replace("\n", "")
+    ascii_name = raw.encode("ascii", "ignore").decode("ascii").strip(" .") or "download"
+    ascii_name = re.sub(r"\s+", "_", ascii_name)
+    ascii_name = re.sub(r"[^0-9A-Za-z._-]+", "_", ascii_name)
+    ascii_name = re.sub(r"_+", "_", ascii_name).strip("._") or "download"
+    _, ext = os.path.splitext(raw)
+    if ext and not ascii_name.lower().endswith(ext.lower()):
+        ascii_name = f"{ascii_name}{ext}"
+    return (
+        f'{disposition}; filename="{ascii_name}"; '
+        f"filename*=UTF-8''{quote(raw)}"
+    )
 
 
 def get_user_documents_dir(user_id: str | None) -> str:

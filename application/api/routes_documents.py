@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from urllib.parse import unquote
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
@@ -28,6 +28,28 @@ def _safe_name(name: str) -> str:
     if not cleaned or cleaned in {".", ".."}:
         raise HTTPException(status_code=400, detail="Invalid document name")
     return cleaned
+
+
+def _resolve_upload_filename(
+    file: UploadFile,
+    original_filename: str | None,
+) -> str:
+    """Prefer UTF-8 form field; fall back to repaired multipart filename."""
+    candidates = [
+        (original_filename or "").strip(),
+        docs.decode_upload_filename(file.filename),
+        (file.filename or "").strip(),
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        safe = docs.sanitize_filename(raw)
+        if any(ord(c) > 127 for c in safe):
+            return safe
+    for raw in candidates:
+        if raw:
+            return docs.sanitize_filename(raw)
+    return docs.sanitize_filename("upload.bin")
 
 
 @router.get("/config")
@@ -73,13 +95,23 @@ def list_documents(request: Request):
 async def upload_document(
     request: Request,
     file: UploadFile = File(...),
+    original_filename: str | None = Form(
+        None,
+        description="UTF-8 original name from the browser (avoids multipart mangling)",
+    ),
     parse: int = Query(
         1,
         description="1=start sync after upload, 0=upload only (caller starts /sync)",
     ),
 ):
     user_id = require_user_id(request)
-    file_name = docs.sanitize_filename(file.filename or "")
+    file_name = _resolve_upload_filename(file, original_filename)
+    logger.info(
+        "Documents upload name resolve: form=%r multipart=%r → %r",
+        original_filename,
+        file.filename,
+        file_name,
+    )
     file_bytes = await file.read()
     try:
         entry = docs.upload_document(
@@ -113,17 +145,23 @@ def get_pdf(request: Request, filename: str):
     except docs.DocumentsServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     if path.suffix.lower() != ".pdf":
-        # Still serve original for non-pdf via same button label in some cases
         return FileResponse(
             path,
-            filename=path.name,
             media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": docs.content_disposition(
+                    path.name, disposition="attachment"
+                )
+            },
         )
     return FileResponse(
         path,
-        filename=path.name,
         media_type="application/pdf",
-        content_disposition_type="inline",
+        headers={
+            "Content-Disposition": docs.content_disposition(
+                path.name, disposition="inline"
+            )
+        },
     )
 
 
@@ -145,7 +183,9 @@ def get_markdown(
             content=text.encode("utf-8"),
             media_type="text/markdown; charset=utf-8",
             headers={
-                "Content-Disposition": f'attachment; filename="{path.name}"'
+                "Content-Disposition": docs.content_disposition(
+                    path.name, disposition="attachment"
+                )
             },
         )
     html_doc = docs.markdown_viewer_html(text, path.name)

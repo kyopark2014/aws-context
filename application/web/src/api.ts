@@ -230,6 +230,9 @@ export const api = {
     uiLog("documents:upload start", { name: file.name, size: file.size });
     const form = new FormData();
     form.append("file", file);
+    // UTF-8 text field — do not rely on multipart Content-Disposition filename
+    // (ASCII-only fallbacks used to collapse Hangul names to Entra_ID_PDF.pdf).
+    form.append("original_filename", file.name);
     const parse = options?.parse === false ? 0 : 1;
     const res = await fetch(`/api/documents/upload?parse=${parse}`, {
       method: "POST",
@@ -262,6 +265,7 @@ export const api = {
     uiLog("rag:upload start", { name: file.name, size: file.size });
     const form = new FormData();
     form.append("file", file);
+    form.append("original_filename", file.name);
     const res = await fetch("/api/rag/upload", {
       method: "POST",
       credentials: "include",

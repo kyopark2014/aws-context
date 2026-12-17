@@ -2,7 +2,7 @@
 
 ## 개요
 
-**AWS Context**는 조직 내 흩어진 데이터(DB, 문서 등)의 관계를 자동으로 **지식 그래프(Knowledge Graph)**로 매핑하고, AI 에이전트가 런타임에 검색·탐색할 수 있게 하는 **거버넌스가 적용된 컨텍스트 레이어**입니다.
+**AWS Context**는 조직 내 흩어진 데이터(DB, 문서 등)의 관계를 자동으로 **지식 그래프(Conversation Map)**로 매핑하고, AI 에이전트가 런타임에 검색·탐색할 수 있게 하는 **거버넌스가 적용된 컨텍스트 레이어**입니다.
 
 이 프로젝트는 Managed Knowledge Base(비정형 문서)와 `analytics-for-bus-schedule` Glue `businfo`(정형 버스 도착 데이터)를 하나의 **Agent Context**에 연결하고, FastAPI + React Agent UI와 **search-context MCP**(Skills over MCP / AgentCore Runtime)로 조회합니다. 에이전트마다 별도 RAG 파이프라인을 두지 않고, 공유 그래프 위에서 Search·Traverse·ExecuteSql·AgenticRetrieve를 사용합니다.
 
@@ -20,16 +20,17 @@
 6. [핵심 개념 및 구성 요소](#핵심-개념-및-구성-요소)
 7. [에이전트가 활용하는 4가지 방법](#에이전트가-활용하는-4가지-방법)
 8. [AWS Context 레이어 아키텍처](#aws-context-레이어-아키텍처)
-9. [Documents → multimodal OCR → 원본 문서 표시](#documents--multimodal-ocr--원본-문서-표시)
-10. [권한 제어와 신원 기반 접근 제한](#권한-제어와-신원-기반-접근-제한)
-11. [설치 및 테스트 UI](#설치-및-테스트-ui)
-12. [대표 사용 사례](#대표-사용-사례)
-13. [대상 사용자](#대상-사용자)
-14. [관련 AWS 서비스](#관련-aws-서비스)
-15. [코드 예제 — 데이터 넣기](#코드-예제--데이터-넣기)
-16. [코드 예제 — 검색하기](#코드-예제--검색하기)
-17. [API 선택 가이드](#api-선택-가이드)
-18. [참고 자료](#참고-자료)
+9. [Ontology 적용](#ontology-적용)
+10. [Documents → multimodal OCR → 원본 문서 표시](#documents--multimodal-ocr--원본-문서-표시)
+11. [권한 제어와 신원 기반 접근 제한](#권한-제어와-신원-기반-접근-제한)
+12. [설치 및 테스트 UI](#설치-및-테스트-ui)
+13. [대표 사용 사례](#대표-사용-사례)
+14. [대상 사용자](#대상-사용자)
+15. [관련 AWS 서비스](#관련-aws-서비스)
+16. [코드 예제 — 데이터 넣기](#코드-예제--데이터-넣기)
+17. [코드 예제 — 검색하기](#코드-예제--검색하기)
+18. [API 선택 가이드](#api-선택-가이드)
+19. [참고 자료](#참고-자료)
 
 ## 시스템 아키텍처
 
@@ -238,6 +239,29 @@ AWS Context는 MCP 도구 + API로 노출되어 Bedrock AgentCore, AWS Quick, St
 데이터를 이동시키지 않고 메타데이터·문서만 인덱싱하며, 실제 데이터가 필요하면 원본 소스에 직접 쿼리합니다. 메타데이터는 **Apache Iceberg** 포맷으로 Amazon S3 Tables에 공개되어 Athena, Redshift, Spark 등으로도 직접 쿼리할 수 있습니다.
 
 본 프로젝트의 비정형 문서는 위 Data Sources 레이어에 **미리 정제된 markdown**으로 들어갑니다. Managed KB가 스캔 PDF를 직접 OCR하지 않도록 Documents가 앞단에서 변환하고, Context 조회 UI는 KB 청크와 함께 **원본 파일**을 열어 볼 수 있게 합니다(다음 절).
+
+## Ontology 적용
+
+온톨로지는 Agent Context가 데이터에 적용하는 **공유 어휘**(클래스·관계·SHACL/OWL 규칙)입니다. 설정은 **얻기 → (필요하면 검토·게시) → Agent Context에 연결** 순서로 진행합니다.
+
+자세한 절차·제한·API는 **[ontology.md](./ontology.md)**를 참고하세요.
+
+### 확보 방법 3가지
+
+| 방법 | 요약 | 상태 |
+|------|------|------|
+| **Built-in** | `data`(Glue 등 구조화), `enterprise` / `business-process`(Managed KB) | 항상 Published, 수정 불가 |
+| **BYO** | OWL을 Turtle(`.ttl`)로 업로드 | 검증 통과 시 즉시 Published |
+| **Induction** | 정책·용어집 등 문서로 초안 생성 | `DRAFT` → 검토 후 Publish |
+
+### Agent Context 연결
+
+Published 온톨로지는 두 경로로 씁니다.
+
+1. **KB Data mapping** — 문서 엔티티 추출 시 클래스 타입 지정(Ingestion + Import). Managed KB당 온톨로지 최대 10개. 커스텀은 KB 연결에만 매핑 가능.
+2. **Associate ontologies** — 커스텀 온톨로지를 import한 뒤 테이블·컬럼 **Grounding** 제안 생성·승인. Built-in은 Grounding에 사용 불가.
+
+Import되면 Neptune Analytics 그래프에 용어·규칙이 반영되고, Agentic Retrieval이 질문의 온톨로지 용어에 대해 동의어·상하위·규칙 전문을 함께 활용합니다.
 
 ## Documents → multimodal OCR → 원본 문서 표시
 
@@ -814,6 +838,7 @@ for row in response["rows"]:
 
 ## 참고 자료
 
+- [Ontology 설정 가이드 (ontology.md)](./ontology.md) — Built-in / BYO / Induction, Grounding, 제한
 - [What is AWS Context](https://docs.aws.amazon.com/context/latest/userguide/what-is-service.html)
 - [Overview and value proposition](https://docs.aws.amazon.com/context/latest/userguide/what-is-overview.html)
 - [Architecture layers and end-to-end flow](https://docs.aws.amazon.com/context/latest/userguide/how-it-works-architecture-flow.html)
@@ -833,7 +858,7 @@ for row in response["rows"]:
 - [`rag-managed-kb` README](../rag-managed-kb/README.md) — Managed KB / Smart Parsing / OCR 한계
 - 본 README — [Documents multimodal OCR · original_url · 원본 문서 Reference](#documents--multimodal-ocr--원본-문서-표시)
 - [`MCP/search-context/README.md`](MCP/search-context/README.md) — Skills over MCP 배포
-- Caylent Blog: AWS Context: AWS's Automated Knowledge Graph for AI Agents
+- Caylent Blog: AWS Context: AWS's Automated Conversation Map for AI Agents
 - AWS Machine Learning Blog: Context intelligence for your data and AI agents at scale
 
 ### Context Window Management

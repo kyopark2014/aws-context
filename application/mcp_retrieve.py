@@ -171,19 +171,22 @@ def retrieve(query):
 
         if "location" in result:
             location = result["location"]
+            metadata = result.get("metadata") or {}
+
             if "s3Location" in location:
                 uri = (
                     location["s3Location"]["uri"]
                     if location["s3Location"]["uri"] is not None
                     else ""
                 )
-                name = uri.split("/")[-1]
-                encoded_name = parse.quote(name)
+                # Bedrock often returns already percent-encoded S3 URIs; decode
+                # for display so Hangul titles are not shown as %EC%84%A4….
+                name = parse.unquote(uri.split("/")[-1])
                 if "/docs/" in uri:
-                    relative = uri.split("/docs/", 1)[1]
+                    relative = parse.unquote(uri.split("/docs/", 1)[1])
                     url = f"{path}/docs/{parse.quote(relative, safe='/')}"
                 else:
-                    url = f"{path}/{doc_prefix}{encoded_name}"
+                    url = f"{path}/{doc_prefix}{parse.quote(name)}"
             elif "webLocation" in location:
                 url = (
                     location["webLocation"]["url"]
@@ -191,6 +194,17 @@ def retrieve(query):
                     else ""
                 )
                 name = "WEB"
+
+            for key in ("original_filename", "source_file", "original_url"):
+                raw_meta = metadata.get(key)
+                if not raw_meta or not isinstance(raw_meta, str):
+                    continue
+                candidate = parse.unquote(raw_meta.strip())
+                if key == "original_url":
+                    candidate = parse.unquote(candidate.rstrip("/").split("/")[-1])
+                if candidate:
+                    name = candidate
+                    break
 
         page = None
         raw_page = (result.get("metadata") or {}).get(

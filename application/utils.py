@@ -692,9 +692,11 @@ def ensure_cloudfront_aws_context_origin(
     origin_id = AWS_CONTEXT_CF_ORIGIN_ID
     region_name = bedrock_region or region or "us-west-2"
     origin_domain = f"{bucket_name}.s3.{region_name}.amazonaws.com"
+    # Only aws-context prefix — do NOT use ``*/documents/*``.
+    # That pattern also matched ``docs/rag-managed-kb/.../documents/...`` and
+    # routed those objects to the aws-context bucket → CloudFront 403.
     path_patterns = [
         "docs/aws-context/*",
-        "*/documents/*",
     ]
 
     cf_client = boto3.client("cloudfront", region_name=region)
