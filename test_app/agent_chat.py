@@ -42,48 +42,7 @@ def _load_skill_body() -> str:
     return ""
 
 
-def _resolve_llm_gateway(cfg: dict[str, Any]) -> tuple[str, str] | None:
-    url = (cfg.get("llm_gateway_url") or "").strip().rstrip("/")
-    key = (cfg.get("llm_gateway_key") or "").strip()
-    if url and key:
-        return url, key
-    rag_cfg = (
-        Path(__file__).resolve().parent.parent.parent
-        / "rag-managed-kb"
-        / "application"
-        / "config.json"
-    )
-    if rag_cfg.is_file():
-        data = json.loads(rag_cfg.read_text(encoding="utf-8"))
-        url = (data.get("llm_gateway_url") or "").strip().rstrip("/")
-        key = (data.get("llm_gateway_key") or "").strip()
-        if url and key:
-            return url, key
-    return None
-
-
 def _build_chat_model(cfg: dict[str, Any]):
-    gateway = _resolve_llm_gateway(cfg)
-    if gateway:
-        from langchain_anthropic import ChatAnthropic
-
-        url, key = gateway
-        # Gateway Claude aliases go through Anthropic Messages (/v1/messages),
-        # not OpenAI chat/completions — same pattern as rag-managed-kb.
-        model = (
-            (cfg.get("llm_gateway_model") or cfg.get("chat_model_id") or "")
-            .strip()
-            or "claude-sonnet-5"
-        )
-        logger.info("Using LLM gateway (Anthropic): %s model=%s", url, model)
-        return ChatAnthropic(
-            model=model,
-            api_key=key,
-            base_url=url,
-            max_tokens=4096,
-            default_headers={"Authorization": f"Bearer {key}"},
-        )
-
     region = cfg.get("region") or "us-west-2"
     model_id = cfg.get("chat_model_id") or "us.anthropic.claude-sonnet-5"
     logger.info("Using Bedrock Converse: %s @ %s", model_id, region)
