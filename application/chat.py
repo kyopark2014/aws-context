@@ -1412,22 +1412,159 @@ sharing_url = config["sharing_url"] if "sharing_url" in config else None
 s3_prefix = "docs"
 capture_prefix = "captures"
 
+_DEFAULT_VAULT_URL = "https://vault.my-agentic-ai.click"
+_VAULT_KEY_RE = re.compile(r"^[^/]+/vault/(.+\.(?:md|markdown))$", re.IGNORECASE)
+_DOCUMENTS_MARKDOWN_KEY_RE = re.compile(
+    r"^(?:session-uploads/)?"
+    r"[^/]+/documents/(?:(?:projects|drawings)/)?markdown/"
+    r"([^/]+\.(?:md|markdown))$",
+    re.IGNORECASE,
+)
+_DOCUMENTS_DOCS_KEY_RE = re.compile(
+    r"^(?:session-uploads/)?"
+    r"[^/]+/documents/(?:(?:projects|drawings)/)?docs/"
+    r"([^/]+)$",
+    re.IGNORECASE,
+)
+
+
+def _vault_base_url() -> str:
+    return (
+        str(config.get("ob_docs_url") or config.get("ob_note_url") or "").strip()
+        or _DEFAULT_VAULT_URL
+    ).rstrip("/")
+
+
+def _vault_note_path_from_key(key: str) -> str | None:
+    raw = (key or "").lstrip("/")
+    if not raw:
+        return None
+    prefix = str(config.get("ob_note_s3_prefix") or "").lstrip("/")
+    if prefix and not prefix.endswith("/"):
+        prefix = f"{prefix}/"
+    if prefix and raw.startswith(prefix):
+        rest = raw[len(prefix) :]
+        if rest.lower().endswith((".md", ".markdown")):
+            return rest
+    match = _VAULT_KEY_RE.match(raw)
+    return match.group(1) if match else None
+
+
+def _is_ob_note_bucket(bucket: str) -> bool:
+    b = (bucket or "").strip()
+    if not b:
+        return False
+    configured = str(config.get("ob_note_s3_bucket") or "").strip()
+    if configured and b == configured:
+        return True
+    return b.startswith("storage-for-ob-note")
+
+
+def _vault_note_viewer_url(note_path: str) -> str:
+    note = (note_path or "").lstrip("/")
+    return f"{_vault_base_url()}/?note={parse.quote(note, safe='')}"
+
+
+def _sharing_base() -> str:
+    return ((sharing_url or path or "") or "").rstrip("/")
+
+
+def _documents_viewer_url_from_key(
+    key: str, *, origin: str | None = None
+) -> str | None:
+    """Map Documents S3 keys to ``/api/documents/...`` (avoid CF/SPA trap)."""
+    raw = (key or "").lstrip("/")
+    if not raw or raw.lower().startswith("api/documents/"):
+        return None
+    base = (origin or "").rstrip("/") or _sharing_base()
+    md = _DOCUMENTS_MARKDOWN_KEY_RE.match(raw)
+    if md:
+        name = md.group(1)
+        viewer = f"/api/documents/{parse.quote(name, safe='')}/markdown"
+        return f"{base}{viewer}" if base else viewer
+    docs = _DOCUMENTS_DOCS_KEY_RE.match(raw)
+    if docs:
+        name = docs.group(1)
+        viewer = f"/api/documents/{parse.quote(name, safe='')}/pdf"
+        return f"{base}{viewer}" if base else viewer
+    return None
+
+
+def _normalize_document_http_url(url: str) -> str:
+    """Rewrite CF vault/documents SPA traps;_presign other CF object paths."""
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return u
+    # Already a working S3_presigned GET.
+    if "X-Amz-Signature=" in u or "X-Amz-Algorithm=" in u:
+        return u
+    parsed = parse.urlparse(u)
+    path_key = parse.unquote(parsed.path or "").lstrip("/")
+    if path_key.lower().startswith("api/documents/"):
+        return u
+    note = _vault_note_path_from_key(path_key)
+    if note:
+        if "note=" in (parsed.query or ""):
+            return u
+        host = (parsed.hostname or "").lower()
+        vault_host = parse.urlparse(_vault_base_url()).hostname or ""
+        if not (host and vault_host and host == vault_host.lower()):
+            return _vault_note_viewer_url(note)
+    origin = ""
+    if parsed.scheme and parsed.netloc:
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+    docs_viewer = _documents_viewer_url_from_key(path_key, origin=origin)
+    if docs_viewer:
+        return docs_viewer
+    # CloudFront/sharing host object path → S3_presigned GET on project bucket.
+    sharing_host = ""
+    try:
+        sharing_host = (parse.urlparse(_sharing_base()).hostname or "").lower()
+    except Exception:
+        sharing_host = ""
+    host = (parsed.hostname or "").lower()
+    if path_key and sharing_host and host == sharing_host:
+        bucket = (s3_bucket or config.get("s3_bucket") or "").strip()
+        if bucket:
+            signed = utils.generate_presigned_get(bucket, path_key)
+            if signed:
+                return signed
+    return u
+
 
 def _s3_or_http_to_sharing_url(uri: str | None) -> str | None:
-    """Prefer CloudFront/sharing_url for s3:// document ids used in Context citations."""
+    """Map document ids to HTTPS viewer/_presigned URLs for Context citations.
+
+    Ob-note vault markdown → ``{ob_docs_url}/?note=…``.
+    Documents markdown/docs → ``/api/documents/...``.
+    Other project keys → S3_presigned GET (not bare CloudFront).
+    """
     if not uri or not isinstance(uri, str):
         return None
     u = uri.strip()
     if u.startswith("http://") or u.startswith("https://"):
-        return u
+        return _normalize_document_http_url(u)
     if not u.startswith("s3://"):
         return None
     rest = u[5:]
     slash = rest.find("/")
     if slash < 0:
         return None
+    bucket = rest[:slash]
     key = rest[slash + 1 :]
-    base = (sharing_url or path or "").rstrip("/")
+    if not key:
+        return None
+    if _is_ob_note_bucket(bucket) or _vault_note_path_from_key(key):
+        note = _vault_note_path_from_key(key)
+        if note:
+            return _vault_note_viewer_url(note)
+    docs_viewer = _documents_viewer_url_from_key(key)
+    if docs_viewer:
+        return docs_viewer
+    signed = utils.generate_presigned_get(bucket, key)
+    if signed:
+        return signed
+    base = _sharing_base()
     if not base:
         return None
     parts = [parse.quote(p, safe="") for p in key.split("/")]
@@ -1487,8 +1624,9 @@ def _references_from_context_payload(payload: dict) -> list:
     """Build UI Reference rows from search-context / use-context style payloads.
 
     Main link uses the retrieved document (markdown) URL. When ``original_url``
-    is present it is converted ``s3://…`` → CloudFront and stored for
-    ``[원본 문서](…)`` at the end of the Reference line.
+    is present it is converted ``s3://…`` → vault viewer / Documents API /
+    S3_presigned GET and stored for ``[원본 문서](…)`` at the end of the
+    Reference line.
     """
     refs: list = []
     seen: set[str] = set()
@@ -1504,6 +1642,8 @@ def _references_from_context_payload(payload: dict) -> list:
         href = (url or "").strip() or _s3_or_http_to_sharing_url(document_id) or (
             document_id or ""
         ).strip()
+        if href:
+            href = _s3_or_http_to_sharing_url(href) or href
         if not href:
             return
         key = href

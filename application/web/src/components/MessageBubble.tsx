@@ -62,6 +62,46 @@ function filterSupersededTextEvents(events: ToolEvent[], content: string): ToolE
   return events.filter((_, index) => !hidden.has(index));
 }
 
+const DEFAULT_VAULT_URL = "https://vault.my-agentic-ai.click";
+
+/**
+ * Rewrite mistaken CF/SPA ``/{user}/vault/*.md`` links to the ob-note vault
+ * note viewer: ``{vault}/?note=<path>`` (same as agentic-work).
+ */
+function resolveVaultNoteHref(href: string | undefined): string | undefined {
+  if (!href) return href;
+  try {
+    const url = new URL(href, window.location.origin);
+    if (url.searchParams.has("note") || url.searchParams.has("path")) {
+      return href;
+    }
+    if (
+      url.searchParams.has("X-Amz-Algorithm") ||
+      url.searchParams.has("X-Amz-Signature")
+    ) {
+      return href;
+    }
+    const path = decodeURIComponent(url.pathname || "");
+    const match = path.match(/^\/[^/]+\/vault\/(.+\.(?:md|markdown))$/i);
+    if (!match) return href;
+    const notePath = match[1];
+    if (!notePath || notePath.includes("..")) return href;
+    const vaultHost = (() => {
+      try {
+        return new URL(DEFAULT_VAULT_URL).hostname.toLowerCase();
+      } catch {
+        return "vault.my-agentic-ai.click";
+      }
+    })();
+    if ((url.hostname || "").toLowerCase() === vaultHost) {
+      return href;
+    }
+    return `${DEFAULT_VAULT_URL}/?note=${encodeURIComponent(notePath)}`;
+  } catch {
+    return href;
+  }
+}
+
 function MarkdownText({ content }: { content: string }) {
   return (
     <ReactMarkdown
@@ -70,7 +110,12 @@ function MarkdownText({ content }: { content: string }) {
       remarkPlugins={[[remarkGfm, { singleTilde: false }]]}
       components={{
         a: ({ href, children, ...props }) => (
-          <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+          <a
+            href={resolveVaultNoteHref(href) ?? href}
+            target="_blank"
+            rel="noopener noreferrer"
+            {...props}
+          >
             {children}
           </a>
         ),

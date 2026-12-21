@@ -50,13 +50,22 @@ def _create_or_update_role(
         return arn
 
 
+def _ob_note_bucket(account_id: str, region: str) -> str:
+    return f"storage-for-ob-note-{account_id}-{region}"
+
+
 def ensure_managed_kb_role(
     *,
     region: str,
     account_id: str,
     bucket: str,
+    extra_buckets: list[str] | None = None,
 ) -> str:
-    """IAM role for Managed KB (S3 read + Bedrock invoke)."""
+    """IAM role for Managed KB (S3 read + Bedrock invoke).
+
+    Grants ListBucket/GetObject on ``bucket`` plus any ``extra_buckets``
+    (e.g. ob-note vault ``storage-for-ob-note-…`` used by Context data sources).
+    """
     iam = boto3.client("iam", region_name=region)
     role_name = _role_name(region)
     trust = {
@@ -106,6 +115,15 @@ def ensure_managed_kb_role(
             }
         ),
     )
+    buckets = [bucket]
+    for b in extra_buckets or []:
+        b = (b or "").strip()
+        if b and b not in buckets:
+            buckets.append(b)
+    # Default: allow reading ob-note vault when data sources point there.
+    ob_bucket = _ob_note_bucket(account_id, region)
+    if ob_bucket not in buckets:
+        buckets.append(ob_bucket)
     iam.put_role_policy(
         RoleName=role_name,
         PolicyName=f"kb-s3-for-{MANAGED_KB_NAME}",
@@ -117,17 +135,20 @@ def ensure_managed_kb_role(
                         "Sid": "S3ListBucket",
                         "Effect": "Allow",
                         "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
-                        "Resource": [f"arn:aws:s3:::{bucket}"],
+                        "Resource": [f"arn:aws:s3:::{b}" for b in buckets],
                     },
                     {
                         "Sid": "S3GetObjects",
                         "Effect": "Allow",
                         "Action": ["s3:GetObject", "s3:GetObjectVersion"],
-                        "Resource": [f"arn:aws:s3:::{bucket}/*"],
+                        "Resource": [f"arn:aws:s3:::{b}/*" for b in buckets],
                     },
                 ],
             }
         ),
+    )
+    logger.info(
+        "KB role %s S3 buckets: %s", role_name, ", ".join(buckets)
     )
     logger.info("Waiting for IAM role propagation...")
     time.sleep(10)
@@ -313,6 +334,11 @@ def ensure_managed_knowledge_base(
     and optional ``data_source_id`` for the default docs prefix DS.
     """
     client = boto3.client("bedrock-agent", region_name=region)
+    # Always refresh role policies (docs bucket + ob-note vault) so Context
+    # data sources pointing at storage-for-ob-note-… can validate.
+    role_arn = ensure_managed_kb_role(
+        region=region, account_id=account_id, bucket=bucket
+    )
     existing = find_kb_by_name(client, MANAGED_KB_NAME)
 
     if existing:
@@ -338,6 +364,7 @@ def ensure_managed_knowledge_base(
             "data_source_id": "",
             "s3_bucket": bucket,
             "s3_docs_prefix": docs_prefix if docs_prefix.endswith("/") else docs_prefix + "/",
+            "role_arn": role_arn,
         }
         if ensure_default_ds:
             result["data_source_id"] = ensure_default_docs_data_source(
@@ -349,9 +376,6 @@ def ensure_managed_knowledge_base(
             )
         return result
 
-    role_arn = ensure_managed_kb_role(
-        region=region, account_id=account_id, bucket=bucket
-    )
     logger.info("Creating Managed Knowledge Base: %s", MANAGED_KB_NAME)
     response = client.create_knowledge_base(
         name=MANAGED_KB_NAME,

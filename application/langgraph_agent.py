@@ -564,6 +564,9 @@ def upload_file_to_s3(filepath: str) -> str:
         with open(full_path, "rb") as f:
             s3.put_object(Bucket=s3_bucket, Key=filepath, Body=f.read(), ContentType=content_type)
 
+        url = utils.generate_presigned_get(s3_bucket, filepath)
+        if url:
+            return f"Upload complete: {url}"
         if sharing_url:
             url = f"{sharing_url}/{url_parse.quote(filepath)}"
             return f"Upload complete: {url}"
