@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import sys
 import os
@@ -1809,18 +1810,51 @@ async def create_agent(
 
     global mcp_tool_servers
     mcp_tool_servers = {}
+    import mcp_skills
+
+    mcp_entries: list = []
     try:
         mcp_tools = []
-        for server_name, params in server_params.items():
-            try:
-                async with MCPAdapter({"mcpServers": {server_name: params}}) as adapter:
-                    logger.info(f"MCP client is initialized successfully")
-                    _tools = await adapter.list_tools()
-                for t in _tools:
+        if server_params:
+            # Start servers together. Wall time follows the slowest server, not the sum.
+            init_sem = asyncio.Semaphore(6)
+
+            async def _load_one(server_name: str, params: dict) -> tuple[str, list, list]:
+                async with init_sem:
+                    skill_entries: list = []
+                    async with MCPAdapter({"mcpServers": {server_name: params}}) as adapter:
+                        logger.info(f"MCP client is initialized successfully")
+                        server_tools = await adapter.list_tools()
+                        # Skills metadata rides the same open connection. Closing the
+                        # adapter first would respawn stdio servers just to call skills/list.
+                        try:
+                            skill_entries = await mcp_skills.discover_skills_from_connected_client(
+                                adapter.client,
+                                server_name,
+                                params,
+                            )
+                        except Exception as skill_exc:
+                            skill_entries = []
+                            logger.warning(
+                                "MCP skills discovery failed for %s: %s",
+                                server_name,
+                                skill_exc,
+                            )
+                    return server_name, server_tools, skill_entries
+
+            load_results = await asyncio.gather(
+                *[_load_one(server_name, params) for server_name, params in server_params.items()],
+                return_exceptions=True,
+            )
+            for server_name, loaded in zip(server_params.keys(), load_results):
+                if isinstance(loaded, Exception):
+                    logger.error(f"Failed to load MCP server '{server_name}': {loaded}")
+                    continue
+                _name, server_tools, skill_entries = loaded
+                mcp_entries.extend(skill_entries)
+                for t in server_tools:
                     mcp_tool_servers[t.name] = server_name
-                mcp_tools.extend(_tools)
-            except Exception as _mcp_err:
-                logger.error(f"Failed to load MCP server '{server_name}': {_mcp_err}")
+                mcp_tools.extend(server_tools)
         # add MCP tools
         # logger.info(f"mcp_tools: {mcp_tools}")        
         for tool in mcp_tools:
@@ -1834,17 +1868,14 @@ async def create_agent(
         logger.error(f"Error creating MCP client or getting tools: {e}")
         logger.info(f"Falling back to builtin tools only (count: {len(tools)})")
 
-    # Skills over MCP (SEP-2640) — e.g. search-context skill://search-context/SKILL.md
+    # Skills over MCP were listed on the same connection as list_tools().
     mcp_skill_names: list[str] = []
     try:
-        import mcp_skills
-
-        mcp_entries = await mcp_skills.discover_mcp_skills(server_params)
         mcp_skill_names = skill.register_mcp_skills(mcp_entries)
         if mcp_skill_names:
             logger.info("MCP skills registered: %s", mcp_skill_names)
     except Exception as mcp_skill_exc:
-        logger.warning("MCP skills discovery skipped: %s", mcp_skill_exc)
+        logger.warning("MCP skills registration skipped: %s", mcp_skill_exc)
         
     system_prompt = None
     if chat.skill_mode == "Enable":        
