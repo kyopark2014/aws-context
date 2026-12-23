@@ -180,14 +180,10 @@ def load_config(mcp_type):
         }
 
     if mcp_type == "web_fetch":
-        return {
-            "mcpServers": {
-                "web_fetch": {
-                    "command": "npx",
-                    "args": ["-y", "mcp-server-fetch-typescript"],
-                }
-            }
-        }
+        # Now an in-process tool set (web_fetch_tools.py), attached by create_agent when
+        # "web_fetch" is selected. The old stdio mcp-server-fetch-typescript needed
+        # Playwright/Chromium, which the runtime image does not ship.
+        return {}
 
     if mcp_type == "text_extraction":
         return {
