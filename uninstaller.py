@@ -44,6 +44,7 @@ ROLE_NAMES = [
 ]
 
 GLUE_QUERY_TABLE = "businfo_parquet"
+GLUE_QUERY_REFRESH_TABLE = "businfo_parquet_refresh"
 GLUE_DATABASE = "businfo"
 
 
@@ -272,11 +273,18 @@ def delete_query_table(cfg: Dict[str, Any]) -> bool:
     prefix = f"{table}/"
     removed = False
 
-    try:
-        glue.get_table(DatabaseName=database, Name=table)
-        athena_out = f"s3://aws-athena-query-results-{account_id}-{region}/"
+    athena_out = f"s3://aws-athena-query-results-{account_id}-{region}/"
+
+    def _drop_table(name: str) -> bool:
+        try:
+            glue.get_table(DatabaseName=database, Name=name)
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "EntityNotFoundException":
+                logger.info(f"  Table not found: {database}.{name}")
+                return False
+            raise
         qe = athena.start_query_execution(
-            QueryString=f"DROP TABLE IF EXISTS {table}",
+            QueryString=f"DROP TABLE IF EXISTS {name}",
             QueryExecutionContext={"Database": database},
             ResultConfiguration={"OutputLocation": athena_out},
         )["QueryExecutionId"]
@@ -287,26 +295,32 @@ def delete_query_table(cfg: Dict[str, Any]) -> bool:
             if st in ("SUCCEEDED", "FAILED", "CANCELLED"):
                 break
             time.sleep(1)
-        logger.info(f"  ✓ Dropped Glue table {database}.{table}")
-        removed = True
-    except ClientError as e:
-        if e.response["Error"]["Code"] != "EntityNotFoundException":
-            logger.warning(f"  Could not drop table: {e}")
-        else:
-            logger.info(f"  Table not found: {database}.{table}")
+        logger.info(f"  ✓ Dropped Glue table {database}.{name}")
+        return True
 
-    # Clear leftover Parquet objects
+    try:
+        if _drop_table(table):
+            removed = True
+        _drop_table(GLUE_QUERY_REFRESH_TABLE)
+    except ClientError as e:
+        logger.warning(f"  Could not drop table: {e}")
+
+    # Clear leftover Parquet objects (canonical + refresh prefixes)
     try:
         paginator = s3.get_paginator("list_objects_v2")
         deleted_objs = 0
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-            objs = [{"Key": o["Key"]} for o in page.get("Contents", [])]
-            if not objs:
-                continue
-            s3.delete_objects(Bucket=bucket, Delete={"Objects": objs})
-            deleted_objs += len(objs)
+        for clear_prefix in (prefix, f"{GLUE_QUERY_REFRESH_TABLE}/"):
+            for page in paginator.paginate(Bucket=bucket, Prefix=clear_prefix):
+                objs = [{"Key": o["Key"]} for o in page.get("Contents", [])]
+                if not objs:
+                    continue
+                s3.delete_objects(Bucket=bucket, Delete={"Objects": objs})
+                deleted_objs += len(objs)
         if deleted_objs:
-            logger.info(f"  ✓ Deleted {deleted_objs} S3 objects under s3://{bucket}/{prefix}")
+            logger.info(
+                f"  ✓ Deleted {deleted_objs} S3 objects under "
+                f"s3://{bucket}/{prefix} (+ refresh prefix)"
+            )
             removed = True
         else:
             logger.info(f"  No S3 objects under s3://{bucket}/{prefix}")

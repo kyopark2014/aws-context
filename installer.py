@@ -45,6 +45,8 @@ GLUE_TABLE = "businfo"
 # Context ExecuteSql rejects JSON tables with non-Hive partition paths
 # (YYYY/MM/DD/HH). Materialize a flat Parquet table for reliable querying.
 GLUE_QUERY_TABLE = "businfo_parquet"
+# Staging table/prefix used to refresh the snapshot without DROP-ing the live table.
+GLUE_QUERY_REFRESH_TABLE = "businfo_parquet_refresh"
 AGENT_CONTEXT_NAME = "aws-context"
 GLUE_CONNECTION_NAME = "aws-context-glue-businfo"
 KB_CONNECTION_NAME = "aws-context-managed-kb"
@@ -231,44 +233,64 @@ def _run_athena(sql: str, database: str, output_location: str, timeout: int = 18
     raise TimeoutError(f"Athena query {qe} timed out")
 
 
-def ensure_businfo_parquet_table(bus: Dict[str, str]) -> Dict[str, str]:
-    """
-    Materialize a non-partitioned Parquet table for AWS Context ExecuteSql.
+def _normalize_s3_location(location: str) -> str:
+    location = (location or "").strip()
+    if location and not location.endswith("/"):
+        location += "/"
+    return location
 
-    Firehose lands JSON under YYYY/MM/DD/HH (non-Hive). Context rejects those
-    partitions for CSV/JSON tables; Parquet without partitions works.
-    """
-    logger.info("[2.5/7] Ensuring Glue query table (Parquet) for ExecuteSql")
-    bucket = bus["s3_bucket"]
-    ext_location = f"s3://{bucket}/{GLUE_QUERY_TABLE}/"
-    athena_out = f"s3://aws-athena-query-results-{account_id}-{region}/"
 
-    exists = False
+def _glue_table_exists(name: str) -> bool:
     try:
-        glue.get_table(DatabaseName=GLUE_DATABASE, Name=GLUE_QUERY_TABLE)
-        exists = True
+        glue.get_table(DatabaseName=GLUE_DATABASE, Name=name)
+        return True
     except ClientError as e:
-        if e.response["Error"]["Code"] not in ("EntityNotFoundException",):
+        if e.response["Error"]["Code"] == "EntityNotFoundException":
+            return False
+        raise
+
+
+def _wait_for_glue_table(name: str, timeout: int = 60) -> Dict[str, Any]:
+    deadline = time.time() + timeout
+    last_err: Optional[Exception] = None
+    while time.time() < deadline:
+        try:
+            return glue.get_table(DatabaseName=GLUE_DATABASE, Name=name)["Table"]
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "EntityNotFoundException":
+                raise
+            last_err = e
+            time.sleep(1)
+    raise TimeoutError(
+        f"Glue table {GLUE_DATABASE}.{name} not visible within {timeout}s"
+    ) from last_err
+
+
+def _clear_s3_prefix(bucket: str, prefix: str) -> None:
+    s3 = boto3.client("s3", region_name=region)
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        objs = [{"Key": o["Key"]} for o in page.get("Contents", [])]
+        if objs:
+            s3.delete_objects(Bucket=bucket, Delete={"Objects": objs})
+
+
+def _delete_glue_table_metadata(name: str) -> None:
+    """Remove Glue metadata only so CTAS snapshot files stay intact."""
+    try:
+        glue.delete_table(DatabaseName=GLUE_DATABASE, Name=name)
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "EntityNotFoundException":
             raise
 
-    if exists:
-        # Refresh snapshot so smoke tests see current businfo rows.
-        logger.info(f"  Refreshing {GLUE_QUERY_TABLE} via Athena CTAS")
-        _run_athena(f"DROP TABLE IF EXISTS {GLUE_QUERY_TABLE}", GLUE_DATABASE, athena_out)
-        # DROP TABLE removes metadata only for managed CTAS; clear leftover objects.
-        s3 = boto3.client("s3", region_name=region)
-        paginator = s3.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=bucket, Prefix=f"{GLUE_QUERY_TABLE}/"):
-            objs = [{"Key": o["Key"]} for o in page.get("Contents", [])]
-            if objs:
-                s3.delete_objects(Bucket=bucket, Delete={"Objects": objs})
 
+def _ctas_parquet_table(table: str, location: str, athena_out: str) -> None:
     _run_athena(
         f"""
-        CREATE TABLE {GLUE_QUERY_TABLE}
+        CREATE TABLE {table}
         WITH (
           format = 'PARQUET',
-          external_location = '{ext_location}'
+          external_location = '{location}'
         ) AS
         SELECT timestamp, routeid, remainseatcnt, plateno, predicttime,
                partition_0, partition_1, partition_2, partition_3
@@ -277,14 +299,74 @@ def ensure_businfo_parquet_table(bus: Dict[str, str]) -> Dict[str, str]:
         GLUE_DATABASE,
         athena_out,
     )
-    table = glue.get_table(DatabaseName=GLUE_DATABASE, Name=GLUE_QUERY_TABLE)["Table"]
-    logger.info(
-        f"  ✓ {GLUE_QUERY_TABLE} @ {table['StorageDescriptor'].get('Location')}"
+    _wait_for_glue_table(table)
+
+
+def ensure_businfo_parquet_table(bus: Dict[str, str]) -> Dict[str, str]:
+    """
+    Materialize a non-partitioned Parquet table for AWS Context ExecuteSql.
+
+    Firehose lands JSON under YYYY/MM/DD/HH (non-Hive). Context rejects those
+    partitions for CSV/JSON tables; Parquet without partitions works.
+
+    Refresh writes a staging snapshot and retargets the live table location so
+    ExecuteSql never sees businfo_parquet disappear (DROP TABLE race).
+    """
+    logger.info("[2.5/7] Ensuring Glue query table (Parquet) for ExecuteSql")
+    bucket = bus["s3_bucket"]
+    canonical = f"s3://{bucket}/{GLUE_QUERY_TABLE}/"
+    refresh_location = f"s3://{bucket}/{GLUE_QUERY_REFRESH_TABLE}/"
+    athena_out = f"s3://aws-athena-query-results-{account_id}-{region}/"
+
+    if not _glue_table_exists(GLUE_QUERY_TABLE):
+        # Leftover objects make CTAS fail if the prefix is not empty.
+        _clear_s3_prefix(bucket, f"{GLUE_QUERY_TABLE}/")
+        _ctas_parquet_table(GLUE_QUERY_TABLE, canonical, athena_out)
+    else:
+        current = _normalize_s3_location(
+            (
+                glue.get_table(DatabaseName=GLUE_DATABASE, Name=GLUE_QUERY_TABLE)[
+                    "Table"
+                ].get("StorageDescriptor")
+                or {}
+            ).get("Location")
+            or canonical
+        )
+        target = refresh_location if current == canonical else canonical
+        target_prefix = (
+            f"{GLUE_QUERY_REFRESH_TABLE}/"
+            if target == refresh_location
+            else f"{GLUE_QUERY_TABLE}/"
+        )
+        stale_prefix = (
+            f"{GLUE_QUERY_TABLE}/"
+            if target == refresh_location
+            else f"{GLUE_QUERY_REFRESH_TABLE}/"
+        )
+
+        logger.info(
+            f"  Refreshing {GLUE_QUERY_TABLE} via staging CTAS → {target}"
+        )
+        _delete_glue_table_metadata(GLUE_QUERY_REFRESH_TABLE)
+        _clear_s3_prefix(bucket, target_prefix)
+        _ctas_parquet_table(GLUE_QUERY_REFRESH_TABLE, target, athena_out)
+        _run_athena(
+            f"ALTER TABLE {GLUE_QUERY_TABLE} SET LOCATION '{target}'",
+            GLUE_DATABASE,
+            athena_out,
+        )
+        _delete_glue_table_metadata(GLUE_QUERY_REFRESH_TABLE)
+        _clear_s3_prefix(bucket, stale_prefix)
+
+    table = _wait_for_glue_table(GLUE_QUERY_TABLE)
+    location = _normalize_s3_location(
+        table["StorageDescriptor"].get("Location") or canonical
     )
+    logger.info(f"  ✓ {GLUE_QUERY_TABLE} @ {location}")
     return {
         "glue_query_table": GLUE_QUERY_TABLE,
         "glue_query_table_arn": bus["glue_query_table_arn"],
-        "glue_query_s3_location": ext_location,
+        "glue_query_s3_location": location,
     }
 
 
@@ -817,6 +899,54 @@ def create_agent_context(
     return {"agent_context_id": ac["id"], "agent_context_arn": ac["arn"]}
 
 
+def _is_transient_glue_table_miss(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "failed to resolve the glue table" in msg
+        or "table businfo_parquet not found" in msg
+        or ("glue table" in msg and "not found" in msg)
+    )
+
+
+def _execute_sql_when_table_ready(
+    agent_context_id: str,
+    connection_id: str,
+    statement: str,
+    table_arn: str,
+    table_name: str,
+    timeout: int = 60,
+) -> Dict[str, Any]:
+    """Retry ExecuteSql while a concurrent refresh briefly hides the Glue table."""
+    deadline = time.time() + timeout
+    last_err: Optional[Exception] = None
+    while time.time() < deadline:
+        try:
+            _wait_for_glue_table(table_name, timeout=5)
+            return context.execute_sql(
+                agentContextId=agent_context_id,
+                connectionId=connection_id,
+                query={
+                    "sql": {
+                        "statement": statement,
+                        "tables": [{"glueTableArn": table_arn}],
+                    }
+                },
+            )
+        except TimeoutError as e:
+            last_err = e
+            logger.warning(f"  Waiting for Glue table {table_name} …")
+            time.sleep(2)
+        except ClientError as e:
+            if not _is_transient_glue_table_miss(e):
+                raise
+            last_err = e
+            logger.warning(f"  ExecuteSql waiting for {table_name}: {e}")
+            time.sleep(3)
+    raise RuntimeError(
+        f"ExecuteSql could not resolve {GLUE_DATABASE}.{table_name} within {timeout}s"
+    ) from last_err
+
+
 def smoke_test(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Search graph + ExecuteSql against businfo_parquet + AgenticRetrieve (KB)."""
     logger.info("[6/7] Running smoke tests")
@@ -846,15 +976,12 @@ def smoke_test(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     # 2) ExecuteSql on Parquet query table
     sql = f'SELECT COUNT(*) AS "cnt" FROM "{table_arn}"'
-    sql_resp = context.execute_sql(
-        agentContextId=agent_context_id,
-        connectionId=glue_connection_id,
-        query={
-            "sql": {
-                "statement": sql,
-                "tables": [{"glueTableArn": table_arn}],
-            }
-        },
+    sql_resp = _execute_sql_when_table_ready(
+        agent_context_id,
+        glue_connection_id,
+        sql,
+        table_arn,
+        cfg.get("glue_query_table", GLUE_QUERY_TABLE),
     )
     rows = sql_resp.get("rows", [])
     results["sql_table"] = cfg.get("glue_query_table", GLUE_QUERY_TABLE)
@@ -862,18 +989,15 @@ def smoke_test(cfg: Dict[str, Any]) -> Dict[str, Any]:
     results["sql_rows"] = rows
     logger.info(f"  ✓ ExecuteSql COUNT(*) on {results['sql_table']} → {rows}")
 
-    sample = context.execute_sql(
-        agentContextId=agent_context_id,
-        connectionId=glue_connection_id,
-        query={
-            "sql": {
-                "statement": (
-                    f'SELECT "routeid", "plateno", "predicttime" '
-                    f'FROM "{table_arn}" LIMIT 3'
-                ),
-                "tables": [{"glueTableArn": table_arn}],
-            }
-        },
+    sample = _execute_sql_when_table_ready(
+        agent_context_id,
+        glue_connection_id,
+        (
+            f'SELECT "routeid", "plateno", "predicttime" '
+            f'FROM "{table_arn}" LIMIT 3'
+        ),
+        table_arn,
+        cfg.get("glue_query_table", GLUE_QUERY_TABLE),
     )
     results["sql_sample_rows"] = sample.get("rows", [])
     logger.info(f"  ✓ ExecuteSql sample → {results['sql_sample_rows']}")
