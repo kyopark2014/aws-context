@@ -4,7 +4,7 @@
 
 **AWS Context**는 조직 내 흩어진 데이터(DB, 문서 등)의 관계를 자동으로 **지식 그래프(Conversation Map)**로 매핑하고, AI 에이전트가 런타임에 검색·탐색할 수 있게 하는 **거버넌스가 적용된 컨텍스트 레이어**입니다.
 
-이 프로젝트는 Managed Knowledge Base(비정형 문서)와 `analytics-for-bus-schedule` Glue `businfo`(정형 버스 도착 데이터)를 하나의 **Agent Context**에 연결하고, FastAPI + React Agent UI와 **search-context MCP**(Skills over MCP / AgentCore Runtime)로 조회합니다. 에이전트마다 별도 RAG 파이프라인을 두지 않고, 공유 그래프 위에서 Search·Traverse·ExecuteSql·AgenticRetrieve를 사용합니다.
+이 프로젝트는 Managed Knowledge Base(비정형 문서)와 `analytics-for-bus-schedule` Glue `businfo`(정형 버스 도착 데이터)를 하나의 **Agent Context**에 연결하고, FastAPI + React Agent UI와 **aws-context MCP**(Skills over MCP / AgentCore Runtime)로 조회합니다. 에이전트마다 별도 RAG 파이프라인을 두지 않고, 공유 그래프 위에서 Search·Traverse·ExecuteSql·AgenticRetrieve를 사용합니다.
 
 문서 경로는 **Documents UI**가 담당합니다. Managed KB Smart Parsing의 **한국어 OCR 한계**를 피하기 위해, 업로드 시 멀티모달로 OCR한 뒤 **markdown**을 KB 데이터 소스로 넣고, sidecar `metadata.json`에 **원본 파일 `original_url`**을 기록합니다. Context 조회 결과(Reference)에서는 markdown(검색·인용용)과 원본 문서(열람용)를 함께 보여 줍니다. 자세한 흐름은 [Documents → multimodal OCR → 원본 문서 표시](#documents--multimodal-ocr--원본-문서-표시)를 참고하세요.
 
@@ -54,7 +54,7 @@ flowchart TB
   end
 
   subgraph MCPServers["MCP Servers"]
-    SC[search-context]
+    SC[aws-context]
     KB[kb-retrieve]
     AWS[aws_documentation]
     WF[web_fetch]
@@ -62,7 +62,7 @@ flowchart TB
   end
 
   subgraph AgentCore["Bedrock AgentCore Runtime"]
-    SCR[search_context Runtime<br/>streamable HTTP + SigV4]
+    SCR[aws_context Runtime<br/>streamable HTTP + SigV4]
   end
 
   subgraph AWSContext["AWS Context — Agent Context"]
@@ -107,7 +107,7 @@ flowchart TB
 | 문서 업로드(Documents) | 원본 → `docs/` 저장 + 멀티모달 OCR → `markdown/` + `{stem}.md.metadata.json`(`original_url`) → per-user KB data source sync |
 | 문서 조회(Context) | KB Connection → `AgenticRetrieve` / Search → MCP가 `original_url` 복원 → UI Reference에 **markdown 링크 + [원본 문서]** |
 | 버스 데이터(정형) | Firehose JSON `businfo` → installer가 Athena CTAS로 `businfo_parquet` → Glue Connection → `ExecuteSql` / Search |
-| Agent UI | LangGraph가 `search-context` MCP 도구(`context_*`)를 호출해 Context API를 사용 |
+| Agent UI | LangGraph가 `aws-context` MCP 도구(`context_*`)를 호출해 Context API를 사용 |
 
 원본 `businfo` 파이프라인은 **이 프로젝트가 만들지 않습니다**(사전 조건). Managed KB는 Documents sync가 per-user data source를 붙이거나, 기존 `rag-managed-kb`를 재사용할 수 있습니다. 문서 품질의 핵심은 **KB Smart Parsing에 맡기지 않고 Documents에서 먼저 markdown화**하는 점입니다.
 
@@ -130,9 +130,9 @@ flowchart TB
 | Docs S3 | `s3://storage-for-aws-context-262976740991-us-west-2/` — `{user}/documents/docs/`(원본) · `{user}/documents/markdown/`(KB 인제스트) |
 | CloudFront (재사용) | `E3JDPI9KDXGKCH` (`https://d2o5dvd6brbwot.cloudfront.net`) — Reference·원본 PDF 공개 URL |
 | Ontologies | `data` (Glue) · `enterprise` + `business-process` (KB) |
-| search-context MCP | AgentCore Runtime `search_context` + ECR `search_context` |
+| aws-context MCP | AgentCore Runtime `aws_context` + ECR `aws_context` |
 | IAM (Context) | `role-context-glue-ingestion/access-for-aws-context`, `role-context-kb-ingestion/access-for-aws-context` |
-| IAM (MCP) | `role-search-context-mcp-for-aws-context-us-west-2` |
+| IAM (MCP) | `role-aws-context-mcp-for-aws-context-us-west-2` |
 
 > `businfo` 원본(JSON + `YYYY/MM/DD/HH` 파티션)은 Context `ExecuteSql`이 거절할 수 있어, installer가 Athena CTAS로 `businfo_parquet` 스냅샷을 만듭니다.
 
@@ -144,7 +144,7 @@ aws-context/
 ├── requirements.txt
 ├── run_local.sh                 # Agent UI :8501
 ├── config.json                  # Agent Context / Connection / MCP Runtime URL
-├── installer.py                 # Context + IAM + parquet + search-context 배포
+├── installer.py                 # Context + IAM + parquet + aws-context 배포
 ├── uninstaller.py               # MCP + Agent Context 삭제 (KB/원본 businfo 유지)
 ├── application/                 # 정식 Agent UI
 │   ├── server.py
@@ -158,26 +158,26 @@ aws-context/
 │   ├── viewer_html.py           # markdown 미리보기 HTML
 │   ├── chat.py                  # Reference: markdown URL + original_url
 │   ├── langgraph_agent.py       # 답변 말미 ### Reference / [원본 문서]
-│   ├── mcp_config.py            # search-context Remote(SigV4) / 로컬 stdio
+│   ├── mcp_config.py            # aws-context Remote(SigV4) / 로컬 stdio
 │   ├── mcp_retrieve.py          # 선택적 kb-retrieve (Managed KB 직접 Retrieve)
 │   ├── mcp_server_retrieve.py
 │   ├── skill.py / skills/
 │   └── config.json
-├── MCP/search-context/          # Skills over MCP (SEP-2640)
+├── MCP/aws-context/          # Skills over MCP (SEP-2640)
 │   ├── installer.py / uninstaller.py
 │   ├── Dockerfile
-│   ├── mcp_server_search_context.py
+│   ├── mcp_server_aws_context.py
 │   ├── context_skills.py
 │   ├── context_client.py        # AgenticRetrieve 결과에서 original_url 복원
 │   ├── config.json
-│   └── skills/search-context/SKILL.md
+│   └── skills/my-aws-context/SKILL.md
 └── test_app/                    # 초기 콘솔 UI (Search/SQL/Retrieve 직접 호출) :8503
     ├── server.py
     ├── run_local.sh
     └── web/
 ```
 
-### search-context MCP 도구
+### aws-context MCP 도구
 
 | Tool | AWS API | 설명 |
 |------|---------|------|
@@ -187,7 +187,7 @@ aws-context/
 | `context_execute_sql` | ExecuteSql | Glue SQL (`businfo_parquet` 권장) |
 | `context_agentic_retrieve` | AgenticRetrieve | 자연어 통합 질의 |
 
-상세는 [`MCP/search-context/README.md`](MCP/search-context/README.md)를 참고하세요.
+상세는 [`MCP/aws-context/README.md`](MCP/aws-context/README.md)를 참고하세요.
 
 ## 해결하는 문제
 
@@ -340,7 +340,7 @@ sequenceDiagram
 sequenceDiagram
   actor User
   participant Chat as Agent UI / LangGraph
-  participant MCP as search-context
+  participant MCP as aws-context
   participant CC as context_client
   participant Ctx as AWS Context API
 
@@ -360,7 +360,7 @@ sequenceDiagram
 |------|------|------|
 | OCR·저장 | `application/services/documents_service.py`, `documents/pdf2text.py` | 원본·markdown·sidecar 생성 및 S3 업로드 |
 | KB sync | `application/services/documents_kb.py` | per-user DS + ingestion |
-| Context 조회 | `MCP/search-context/context_client.py` | 그래프 NODE의 `attributes.original_url`을 청크/citation에 부착 |
+| Context 조회 | `MCP/aws-context/context_client.py` | 그래프 NODE의 `attributes.original_url`을 청크/citation에 부착 |
 | UI Reference | `application/chat.py`, `langgraph_agent.py` | 주 링크 = markdown(검색 문서), 말미 `[원본 문서](…)` = PDF 등 |
 
 Reference 한 줄 예:
@@ -381,7 +381,7 @@ Reference 한 줄 예:
 | 사용자 열람 | 청크/추출본 위주 | Reference에서 **원본 파일** 동시 제공 |
 | 메타데이터 | (옵션) | `original_url`로 docs ↔ markdown 연결 |
 
-구현 진입점: Documents UI → Sync → Agent Chat에서 `search-context`로 질의 → 답변 하단 Reference.
+구현 진입점: Documents UI → Sync → Agent Chat에서 `aws-context`로 질의 → 답변 하단 Reference.
 
 ## 권한 제어와 신원 기반 접근 제한
 
@@ -512,12 +512,12 @@ context.create_connection(
 
 역할 ARN은 `config.json`의 `glue_access_role_arn`, `kb_access_role_arn` 등에 저장됩니다.
 
-### 7. search-context MCP 호출 권한
+### 7. aws-context MCP 호출 권한
 
-AgentCore Runtime이 Context API를 호출할 때 쓰는 IAM은 `MCP/search-context/installer.py`의 `inline_policy_document()`입니다. **Context를 호출할 수 있는 권한(1차)**만 부여하며, 엔드유저 TIP는 포함하지 않습니다.
+AgentCore Runtime이 Context API를 호출할 때 쓰는 IAM은 `MCP/aws-context/installer.py`의 `inline_policy_document()`입니다. **Context를 호출할 수 있는 권한(1차)**만 부여하며, 엔드유저 TIP는 포함하지 않습니다.
 
 ```python
-# MCP/search-context/installer.py — ContextApis
+# MCP/aws-context/installer.py — ContextApis
 "Action": [
     "context:GetAgentContext",
     "context:GetConnection",
@@ -530,10 +530,10 @@ AgentCore Runtime이 Context API를 호출할 때 쓰는 IAM은 `MCP/search-cont
 "Resource": [agent_context_arn, glue_conn, kb_conn, …],
 ```
 
-MCP 서버는 기본 자격증명으로 boto3 `context` 클라이언트를 만듭니다 (`context_client.py`). 즉 **서비스(SigV4) 세션**으로 Context를 치며, 현재 Agent UI → search-context 경로에는 **엔드유저 신원 전파(TIP)가 없습니다.**
+MCP 서버는 기본 자격증명으로 boto3 `context` 클라이언트를 만듭니다 (`context_client.py`). 즉 **서비스(SigV4) 세션**으로 Context를 치며, 현재 Agent UI → aws-context 경로에는 **엔드유저 신원 전파(TIP)가 없습니다.**
 
 ```python
-# MCP/search-context/context_client.py
+# MCP/aws-context/context_client.py
 def context_client(region: str | None = None):
     return boto3.client("context", region_name=region or …)
 ```
@@ -542,7 +542,7 @@ def context_client(region: str | None = None):
 
 | 항목 | 본 프로젝트 현황 |
 |------|------------------|
-| API 호출 | search-context Runtime role이 Context API 허용 |
+| API 호출 | aws-context Runtime role이 Context API 허용 |
 | 원본 읽기 | Glue/KB **공유** data access role (`accessConfig`) |
 | TIP / IdC | **미연결** — 호출자마다 다른 Lake Formation·문서 ACL이 적용되지 않음 |
 | 결과 | Context를 호출할 수 있으면 **role이 볼 수 있는 전체** `businfo`·KB 문서 범위 |
@@ -566,11 +566,11 @@ def context_client(region: str | None = None):
 
 ```bash
 cd aws-context
-python3 installer.py                 # Agent Context + search-context MCP Runtime
-# python3 installer.py --search-context-only   # MCP만 재배포
-# python3 installer.py --skip-search-context   # Agent Context만
+python3 installer.py                 # Agent Context + aws-context MCP Runtime
+# python3 installer.py --aws-context-only   # MCP만 재배포
+# python3 installer.py --skip-aws-context   # Agent Context만
 # python3 uninstaller.py --yes                 # MCP + Agent Context 삭제 (KB/원본 businfo 유지)
-# python3 uninstaller.py --search-context-only --yes
+# python3 uninstaller.py --aws-context-only --yes
 ```
 
 installer가 하는 일:
@@ -580,7 +580,7 @@ installer가 하는 일:
 3. IAM ingestion / data-access 역할 생성
 4. Glue·KB Connection + Agent Context 생성 (ACTIVE 대기)
 5. smoke test (Search / ExecuteSql / AgenticRetrieve)
-6. `MCP/search-context/installer.py`로 AgentCore Runtime 배포
+6. `MCP/aws-context/installer.py`로 AgentCore Runtime 배포
 
 ### 2. Agent UI (`rag-managed-kb`와 동일 스택)
 
@@ -596,26 +596,26 @@ pip3 install -r requirements.txt
 | `application/` | 정식 Agent UI (tasks / SSE chat / MCP / skills) | **8501** |
 | `test_app/` | 초기 콘솔 UI (Search/SQL/Retrieve 직접 호출) | 8503 (`test_app/run_local.sh`) |
 
-기본 MCP는 **`search-context`**(Skills over MCP)입니다. Config 드로어에서 `kb-retrieve`, `aws_documentation`, `web_fetch` 등을 추가로 고를 수 있습니다.
+기본 MCP는 **`aws-context`**(Skills over MCP)입니다. Config 드로어에서 `kb-retrieve`, `aws_documentation`, `web_fetch` 등을 추가로 고를 수 있습니다.
 
-### 3. search-context MCP (Skills over MCP)
+### 3. aws-context MCP (Skills over MCP)
 
 `ob-note/MCP/use-vault`과 동일한 SEP-2640 + AgentCore Runtime installer 패턴입니다.
 
 ```bash
-cd aws-context/MCP/search-context
+cd aws-context/MCP/aws-context
 python3 installer.py            # IAM → Docker/ECR → AgentCore Runtime
 # python3 uninstaller.py --yes  # Runtime/ECR/IAM만 삭제 (Agent Context 유지)
 ```
 
-`application/mcp_config.py`는 Runtime URL(`search_context_mcp_url`)이 있으면 streamable HTTP(SigV4), 없으면 로컬 stdio로 등록합니다.
+`application/mcp_config.py`는 Runtime URL(`aws_context_mcp_url`)이 있으면 streamable HTTP(SigV4), 없으면 로컬 stdio로 등록합니다.
 
 로컬 stdio 개발:
 
 ```bash
-cd aws-context/MCP/search-context
+cd aws-context/MCP/aws-context
 pip install -r requirements.txt
-MCP_TRANSPORT=stdio python mcp_server_search_context.py
+MCP_TRANSPORT=stdio python mcp_server_aws_context.py
 ```
 
 ### 4. Documents로 한국어 문서 넣기 (권장)
@@ -649,7 +649,7 @@ Managed KB Smart Parsing만으로 스캔·한국어 PDF를 넣으면 OCR이 깨�
 
 - **AWS Glue Data Catalog**: 구조화 소스(S3 등) 메타데이터 기반
 - **Amazon Bedrock Managed Knowledge Base**: 비정형 문서 Connection 경로
-- **Amazon Bedrock AgentCore**: search-context MCP Runtime 호스팅
+- **Amazon Bedrock AgentCore**: aws-context MCP Runtime 호스팅
 - **Amazon Athena**: `businfo` → `businfo_parquet` CTAS
 - **AWS Quick**: 같은 그래프 기술을 쓰는 상위 제품
 - **Amazon Neptune Analytics**: 그래프 저장·질의 엔진 연동
@@ -802,7 +802,7 @@ claude mcp add agent-context \
   --service context-mcp --region us-west-2
 ```
 
-본 프로젝트 Agent UI에서는 `search-context` MCP의 `context_agentic_retrieve`를 사용합니다.
+본 프로젝트 Agent UI에서는 `aws-context` MCP의 `context_agentic_retrieve`를 사용합니다.
 
 ### 방법 C. `ExecuteSql` (직접 SQL — Glue 테이블)
 
@@ -834,7 +834,7 @@ for row in response["rows"]:
 | 이 엔티티와 연결된 다른 것을 조인 없이 보고 싶을 때 | `TraverseAgentContext` / `context_traverse` |
 | 자연어 질문에 근거 있는 답을 받고 싶을 때 | `AgenticRetrieve` / `context_agentic_retrieve` |
 | 직접 짠 SQL로 Glue 테이블만 정확히 질의하고 싶을 때 | `ExecuteSql` / `context_execute_sql` |
-| Claude Code·Kiro·본 Agent UI에서 쓰고 싶을 때 | `search-context` MCP 연결 후 자연어 질의 |
+| Claude Code·Kiro·본 Agent UI에서 쓰고 싶을 때 | `aws-context` MCP 연결 후 자연어 질의 |
 
 
 
@@ -866,6 +866,6 @@ for row in response["rows"]:
 - [CreateAgentContext API Reference](https://docs.aws.amazon.com/context/latest/APIReference/API_CreateAgentContext.html)
 - [`rag-managed-kb` README](../rag-managed-kb/README.md) — Managed KB / Smart Parsing / OCR 한계
 - 본 README — [Documents multimodal OCR · original_url · 원본 문서 Reference](#documents--multimodal-ocr--원본-문서-표시)
-- [`MCP/search-context/README.md`](MCP/search-context/README.md) — Skills over MCP 배포
+- [`MCP/aws-context/README.md`](MCP/aws-context/README.md) — Skills over MCP 배포
 - Caylent Blog: AWS Context: AWS's Automated Conversation Map for AI Agents
 - AWS Machine Learning Blog: Context intelligence for your data and AI agents at scale

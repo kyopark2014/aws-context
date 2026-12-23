@@ -1621,7 +1621,7 @@ def _is_junk_reference_snippet(text: str | None) -> bool:
 
 
 def _references_from_context_payload(payload: dict) -> list:
-    """Build UI Reference rows from search-context / use-context style payloads.
+    """Build UI Reference rows from aws-context / use-context style payloads.
 
     Main link uses the retrieved document (markdown) URL. When ``original_url``
     is present it is converted ``s3://…`` → vault viewer / Documents API /
@@ -1717,7 +1717,7 @@ def get_tool_info(tool_name, tool_content):
     urls = []
     content = ""
 
-    # search-context / use-context MCP — AgenticRetrieve + KB retrieve sources
+    # aws-context / use-context MCP — AgenticRetrieve + KB retrieve sources
     if tool_name in (
         "context_agentic_retrieve",
         "context_kb_retrieve",

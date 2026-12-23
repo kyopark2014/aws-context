@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unified installation script for search-context MCP (AgentCore Runtime, IAM auth).
+Unified installation script for aws-context MCP (AgentCore Runtime, IAM auth).
 
 Sequentially: IAM role → Docker/ECR → AgentCore runtime (+ resource policy).
 Format follows ob-note/MCP/use-vault installer.
@@ -10,7 +10,7 @@ Prerequisites:
   - Docker + AWS CLI available
 
 Usage:
-  cd MCP/search-context && python installer.py
+  cd MCP/aws-context && python installer.py
 """
 
 from __future__ import annotations
@@ -35,19 +35,19 @@ logging.basicConfig(
     format="%(filename)s:%(lineno)d | %(message)s",
     handlers=[logging.StreamHandler(sys.stderr)],
 )
-logger = logging.getLogger("search-context-installer")
+logger = logging.getLogger("aws-context-installer")
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 config_path = os.path.join(script_dir, "config.json")
 parent_config_path = str(Path(script_dir).resolve().parents[1] / "config.json")
 
 MCP_DESCRIPTION = (
-    "AWS Context search-context Streamable HTTP MCP "
+    "AWS Context aws-context Streamable HTTP MCP "
     "(Managed KB + Glue businfo via Context API)"
 )
-RUNTIME_PREFIX = "search_context"
-ROLE_SLUG = "search-context-mcp"
-CONFIG_PREFIX = "search_context_mcp"
+RUNTIME_PREFIX = "aws_context"
+ROLE_SLUG = "aws-context-mcp"
+CONFIG_PREFIX = "aws_context_mcp"
 
 # Keys copied from parent aws-context/config.json into the MCP image config.
 _CONTEXT_KEYS = (
@@ -175,7 +175,7 @@ def update_config(key: str, value: Any) -> bool:
 
 
 def sync_parent_config(config: dict[str, Any]) -> None:
-    """Mirror search-context MCP keys into aws-context/config.json."""
+    """Mirror aws-context MCP keys into aws-context/config.json."""
     if not os.path.isfile(parent_config_path):
         print(f"Parent config not found (skip sync): {parent_config_path}")
         return
@@ -185,8 +185,10 @@ def sync_parent_config(config: dict[str, Any]) -> None:
         if not isinstance(parent, dict):
             return
         parent[f"{CONFIG_PREFIX}_runtime_arn"] = config.get("agent_runtime_arn")
-        parent[f"{CONFIG_PREFIX}_url"] = config.get("search_context_mcp_url") or config.get(
-            "mcp_url"
+        parent[f"{CONFIG_PREFIX}_url"] = (
+            config.get("aws_context_mcp_url")
+            or config.get("search_context_mcp_url")
+            or config.get("mcp_url")
         )
         parent[f"{CONFIG_PREFIX}_role"] = config.get("agent_runtime_role")
         parent[f"{CONFIG_PREFIX}_ecr_repository"] = config.get("ecr_repository")
@@ -209,7 +211,7 @@ def mcp_runtime_url(agent_runtime_arn: str, region: str) -> str:
 
 
 def runtime_repository_name(config: dict[str, Any]) -> str:
-    """ECR / Agent Runtime name: fixed ``search_context``."""
+    """ECR / Agent Runtime name: fixed ``aws_context``."""
     return RUNTIME_PREFIX.replace("-", "_")
 
 
@@ -218,7 +220,7 @@ def role_name_for(config: dict[str, Any]) -> str:
     region = config.get("region") or "us-west-2"
     name = f"role-{ROLE_SLUG}-for-{project}-{region}"
     if len(name) > 64:
-        name = f"role-sc-mcp-{project[:20]}-{region}"[:64]
+        name = f"role-ac-mcp-{project[:20]}-{region}"[:64]
     return name
 
 
@@ -357,7 +359,7 @@ def create_bedrock_agentcore_role(config: dict[str, Any]) -> Optional[str]:
             resp = iam.create_role(
                 RoleName=name,
                 AssumeRolePolicyDocument=json.dumps(trust),
-                Description="Execution role for search-context MCP AgentCore Runtime",
+                Description="Execution role for aws-context MCP AgentCore Runtime",
             )
             role_arn = resp["Role"]["Arn"]
             print(f"✓ New role created: {role_arn}")
@@ -795,7 +797,7 @@ def create_agent_runtime() -> bool:
 
         update_config("agent_runtime_arn", agent_runtime_arn)
         update_config("agent_runtime_name", runtime_name)
-        update_config("search_context_mcp_url", url)
+        update_config("aws_context_mcp_url", url)
         update_config("mcp_url", url)
         update_config("latest_image_tag", image_tag)
         update_config("ecr_repository", repository_name)
@@ -820,14 +822,14 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Deploy search-context MCP as AgentCore Runtime (IAM auth)"
+        description="Deploy aws-context MCP as AgentCore Runtime (IAM auth)"
     )
     parser.parse_args(argv)
 
     os.chdir(script_dir)
 
     print("\n" + "=" * 60)
-    print("search-context MCP — AgentCore Runtime Installation")
+    print("aws-context MCP — AgentCore Runtime Installation")
     print("=" * 60)
 
     config = load_config()
@@ -859,7 +861,11 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config()
     role_arn = config.get("agent_runtime_role")
     arn = config.get("agent_runtime_arn")
-    url = config.get("search_context_mcp_url") or config.get("mcp_url")
+    url = (
+        config.get("aws_context_mcp_url")
+        or config.get("search_context_mcp_url")
+        or config.get("mcp_url")
+    )
 
     if role_arn:
         print(f"\nCreated AgentCore Runtime Role ARN: {role_arn}")

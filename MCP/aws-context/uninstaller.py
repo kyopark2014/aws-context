@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unified uninstallation script for search-context MCP.
+Unified uninstallation script for aws-context MCP.
 
 Sequentially deletes: AgentCore runtime → ECR repository → IAM role.
 Does NOT delete the parent Agent Context / Glue / KB connections
@@ -9,8 +9,8 @@ Does NOT delete the parent Agent Context / Glue / KB connections
 Format follows ob-note/MCP/use-vault uninstaller.
 
 Usage:
-  cd MCP/search-context && python uninstaller.py
-  cd MCP/search-context && python uninstaller.py --yes
+  cd MCP/aws-context && python uninstaller.py
+  cd MCP/aws-context && python uninstaller.py --yes
 """
 
 from __future__ import annotations
@@ -30,9 +30,12 @@ script_dir = os.path.dirname(os.path.abspath(__file__))
 config_path = os.path.join(script_dir, "config.json")
 parent_config_path = str(Path(script_dir).resolve().parents[1] / "config.json")
 
-RUNTIME_PREFIX = "search_context"
-ROLE_SLUG = "search-context-mcp"
-CONFIG_PREFIX = "search_context_mcp"
+RUNTIME_PREFIX = "aws_context"
+ROLE_SLUG = "aws-context-mcp"
+CONFIG_PREFIX = "aws_context_mcp"
+LEGACY_RUNTIME_PREFIX = "search_context"
+LEGACY_ROLE_SLUG = "search-context-mcp"
+LEGACY_CONFIG_PREFIX = "search_context_mcp"
 PARENT_DROP_KEYS = (
     f"{CONFIG_PREFIX}_runtime_arn",
     f"{CONFIG_PREFIX}_url",
@@ -40,11 +43,18 @@ PARENT_DROP_KEYS = (
     f"{CONFIG_PREFIX}_ecr_repository",
     f"{CONFIG_PREFIX}_image_tag",
     f"{CONFIG_PREFIX}_region",
+    f"{LEGACY_CONFIG_PREFIX}_runtime_arn",
+    f"{LEGACY_CONFIG_PREFIX}_url",
+    f"{LEGACY_CONFIG_PREFIX}_role",
+    f"{LEGACY_CONFIG_PREFIX}_ecr_repository",
+    f"{LEGACY_CONFIG_PREFIX}_image_tag",
+    f"{LEGACY_CONFIG_PREFIX}_region",
 )
 LOCAL_DROP_KEYS = (
     "agent_runtime_arn",
     "agent_runtime_name",
     "agent_runtime_role",
+    "aws_context_mcp_url",
     "search_context_mcp_url",
     "mcp_url",
     "latest_image_tag",
@@ -80,16 +90,18 @@ def load_config() -> Optional[dict[str, Any]]:
         config.setdefault("region", parent.get("region") or "us-west-2")
         if parent.get("accountId"):
             config["accountId"] = parent["accountId"]
-        if not config.get("agent_runtime_arn") and parent.get(
-            f"{CONFIG_PREFIX}_runtime_arn"
-        ):
-            config["agent_runtime_arn"] = parent[f"{CONFIG_PREFIX}_runtime_arn"]
-        if not config.get("ecr_repository") and parent.get(
-            f"{CONFIG_PREFIX}_ecr_repository"
-        ):
-            config["ecr_repository"] = parent[f"{CONFIG_PREFIX}_ecr_repository"]
-        if not config.get("agent_runtime_role") and parent.get(f"{CONFIG_PREFIX}_role"):
-            config["agent_runtime_role"] = parent[f"{CONFIG_PREFIX}_role"]
+        if not config.get("agent_runtime_arn"):
+            config["agent_runtime_arn"] = parent.get(
+                f"{CONFIG_PREFIX}_runtime_arn"
+            ) or parent.get(f"{LEGACY_CONFIG_PREFIX}_runtime_arn")
+        if not config.get("ecr_repository"):
+            config["ecr_repository"] = parent.get(
+                f"{CONFIG_PREFIX}_ecr_repository"
+            ) or parent.get(f"{LEGACY_CONFIG_PREFIX}_ecr_repository")
+        if not config.get("agent_runtime_role"):
+            config["agent_runtime_role"] = parent.get(
+                f"{CONFIG_PREFIX}_role"
+            ) or parent.get(f"{LEGACY_CONFIG_PREFIX}_role")
 
     if config.get("project_name") and not config.get("projectName"):
         config["projectName"] = config["project_name"]
@@ -108,6 +120,11 @@ def load_config() -> Optional[dict[str, Any]]:
 
 
 def runtime_repository_name(config: dict[str, Any]) -> str:
+    existing = (
+        config.get("agent_runtime_name") or config.get("ecr_repository") or ""
+    ).strip()
+    if existing:
+        return existing
     return RUNTIME_PREFIX.replace("-", "_")
 
 
@@ -119,7 +136,7 @@ def role_name_for(config: dict[str, Any]) -> str:
         return role_arn.split(":role/")[-1]
     name = f"role-{ROLE_SLUG}-for-{project}-{region}"
     if len(name) > 64:
-        name = f"role-sc-mcp-{project[:20]}-{region}"[:64]
+        name = f"role-ac-mcp-{project[:20]}-{region}"[:64]
     return name
 
 
@@ -258,9 +275,16 @@ def delete_agent_runtime() -> bool:
                         return False
 
         if not deletion_requested:
+            candidate_names = [runtime_name]
+            legacy_name = LEGACY_RUNTIME_PREFIX.replace("-", "_")
+            if legacy_name not in candidate_names:
+                candidate_names.append(legacy_name)
+            current_name = RUNTIME_PREFIX.replace("-", "_")
+            if current_name not in candidate_names:
+                candidate_names.append(current_name)
             response = client.list_agent_runtimes()
             for agent_runtime in response.get("agentRuntimes", []):
-                if agent_runtime.get("agentRuntimeName") == runtime_name:
+                if agent_runtime.get("agentRuntimeName") in candidate_names:
                     runtime_id = agent_runtime["agentRuntimeId"]
                     actual_runtime_name = agent_runtime["agentRuntimeName"]
                     try:
@@ -324,12 +348,27 @@ def delete_ecr_repository() -> bool:
             ecr_client.describe_repositories(repositoryNames=[ecr_repository])
         except ClientError as e:
             if e.response["Error"]["Code"] == "RepositoryNotFoundException":
-                print(
-                    f"ECR repository {ecr_repository} not found (may already be deleted)"
-                )
-                return True
-            print(f"Error checking repository: {e}")
-            return False
+                legacy_repo = LEGACY_RUNTIME_PREFIX.replace("-", "_")
+                if ecr_repository != legacy_repo:
+                    try:
+                        ecr_client.describe_repositories(repositoryNames=[legacy_repo])
+                        ecr_repository = legacy_repo
+                        print(f"Using legacy repository: {ecr_repository}")
+                    except ClientError:
+                        print(
+                            f"ECR repository not found (may already be deleted): "
+                            f"{ecr_repository}"
+                        )
+                        return True
+                else:
+                    print(
+                        f"ECR repository not found (may already be deleted): "
+                        f"{ecr_repository}"
+                    )
+                    return True
+            else:
+                print(f"Error describing ECR repository: {e}")
+                return False
 
         try:
             response = ecr_client.list_images(repositoryName=ecr_repository)
@@ -454,7 +493,7 @@ def delete_iam_resources() -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="search-context MCP AgentCore Uninstaller"
+        description="aws-context MCP AgentCore Uninstaller"
     )
     parser.add_argument(
         "--yes",
@@ -466,7 +505,7 @@ def main() -> int:
     os.chdir(script_dir)
 
     print("\n" + "=" * 60)
-    print("search-context MCP — AgentCore Runtime Uninstallation")
+    print("aws-context MCP — AgentCore Runtime Uninstallation")
     print("=" * 60)
 
     config = load_config()
@@ -484,7 +523,7 @@ def main() -> int:
     if not args.yes:
         print("\n" + "=" * 60)
         print(
-            "WARNING: This will delete search-context MCP runtime, ECR, and IAM role"
+            "WARNING: This will delete aws-context MCP runtime, ECR, and IAM role"
         )
         print("=" * 60)
         response = input("\nAre you sure you want to continue? (yes/no): ")

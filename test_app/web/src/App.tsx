@@ -14,7 +14,7 @@ type Tab = "chat" | "search" | "sql" | "retrieve" | "status";
 const TAB_META: Record<Tab, { title: string; blurb: string }> = {
   chat: {
     title: "Chat (MCP)",
-    blurb: "search-context MCP 도구를 쓰는 에이전트와 대화합니다.",
+    blurb: "aws-context MCP 도구를 쓰는 에이전트와 대화합니다.",
   },
   search: {
     title: "SearchAgentContext",
@@ -132,7 +132,7 @@ function ChatPanel({ config }: { config: AppConfig }) {
     try {
       for await (const ev of api.chatStream({
         message: prompt,
-        mcp_servers: config.default_mcp_servers || ["search-context"],
+        mcp_servers: config.default_mcp_servers || ["aws-context"],
       })) {
         const type = String(ev.type || "");
         if (type === "tool") {
@@ -187,9 +187,9 @@ function ChatPanel({ config }: { config: AppConfig }) {
   return (
     <>
       <section className="panel">
-        <h2>Agent Chat · MCP `search-context`</h2>
+        <h2>Agent Chat · MCP `aws-context`</h2>
         <p className="muted" style={{ marginTop: 0 }}>
-          Skills over MCP (`skill://search-context/SKILL.md`) + tools:
+          Skills over MCP (`skill://my-aws-context/SKILL.md`) + tools:
           context_search / traverse / execute_sql / agentic_retrieve
         </p>
         <div className="field">

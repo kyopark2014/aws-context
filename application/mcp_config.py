@@ -20,8 +20,8 @@ logger = logging.getLogger("mcp-config")
 script_dir = os.path.dirname(os.path.abspath(__file__))
 workingDir = script_dir
 project_root = os.path.dirname(workingDir)
-search_context_dir = os.path.join(project_root, "MCP", "search-context")
-search_context_server = os.path.join(search_context_dir, "mcp_server_search_context.py")
+aws_context_dir = os.path.join(project_root, "MCP", "aws-context")
+aws_context_server = os.path.join(aws_context_dir, "mcp_server_aws_context.py")
 project_config_path = os.path.join(project_root, "config.json")
 
 config = utils.load_config()
@@ -30,9 +30,17 @@ logger.info("config keys: %s", list(config.keys())[:12])
 region = config.get("region", "us-west-2")
 projectName = config.get("projectName", "aws-context")
 contents_dir = os.path.join(project_root, "contents")
-logger.info("workingDir=%s search_context=%s", workingDir, search_context_dir)
+logger.info("workingDir=%s aws_context=%s", workingDir, aws_context_dir)
 
 mcp_user_config = {}
+
+_AWS_CONTEXT_MCP_TYPES = (
+    "aws-context",
+    "aws_context",
+    "search-context",
+    "search_context",
+    "context",
+)
 
 
 def get_secret_value(secret_name):
@@ -68,11 +76,11 @@ def _python_cmd() -> str:
     return sys.executable or "python3"
 
 
-def _search_context_remote_url() -> tuple[str, str] | None:
+def _aws_context_remote_url() -> tuple[str, str] | None:
     """Prefer AgentCore Runtime URL from parent/MCP config (installer output)."""
     for path in (
         project_config_path,
-        os.path.join(search_context_dir, "config.json"),
+        os.path.join(aws_context_dir, "config.json"),
         os.path.join(workingDir, "config.json"),
     ):
         if not os.path.isfile(path):
@@ -85,13 +93,19 @@ def _search_context_remote_url() -> tuple[str, str] | None:
         if not isinstance(data, dict):
             continue
         url = (
-            (data.get("search_context_mcp_url") or data.get("mcp_url") or "")
+            (
+                data.get("aws_context_mcp_url")
+                or data.get("search_context_mcp_url")
+                or data.get("mcp_url")
+                or ""
+            )
             .strip()
             .rstrip("/")
         )
         if url:
             auth_region = (
-                data.get("search_context_mcp_region")
+                data.get("aws_context_mcp_region")
+                or data.get("search_context_mcp_region")
                 or data.get("region")
                 or region
                 or "us-west-2"
@@ -104,14 +118,14 @@ def load_config(mcp_type):
     if mcp_type in ("knowledge base", "RAG"):
         mcp_type = "kb-retrieve"
 
-    if mcp_type in ("search-context", "search_context", "aws-context", "context"):
-        remote = _search_context_remote_url()
+    if mcp_type in _AWS_CONTEXT_MCP_TYPES:
+        remote = _aws_context_remote_url()
         if remote:
             url, auth_region = remote
-            logger.info("Using search-context AgentCore Runtime: %s", url)
+            logger.info("Using aws-context AgentCore Runtime: %s", url)
             return {
                 "mcpServers": {
-                    "search-context": {
+                    "aws-context": {
                         "type": "streamable_http",
                         "url": url,
                         "auth_type": "aws_sigv4",
@@ -120,25 +134,25 @@ def load_config(mcp_type):
                     }
                 }
             }
-        if not os.path.isfile(search_context_server):
-            logger.error("search-context MCP missing: %s", search_context_server)
+        if not os.path.isfile(aws_context_server):
+            logger.error("aws-context MCP missing: %s", aws_context_server)
             return {}
         env = {
             "AWS_CONTEXT_CONFIG": project_config_path
             if os.path.isfile(project_config_path)
             else os.path.join(workingDir, "config.json"),
-            "PYTHONPATH": search_context_dir,
+            "PYTHONPATH": aws_context_dir,
             "MCP_TRANSPORT": "stdio",
         }
         existing = os.environ.get("PYTHONPATH")
         if existing:
-            env["PYTHONPATH"] = f"{search_context_dir}{os.pathsep}{existing}"
-        logger.info("Using local search-context stdio MCP (AgentCore not installed)")
+            env["PYTHONPATH"] = f"{aws_context_dir}{os.pathsep}{existing}"
+        logger.info("Using local aws-context stdio MCP (AgentCore not installed)")
         return {
             "mcpServers": {
-                "search-context": {
+                "aws-context": {
                     "command": _python_cmd(),
-                    "args": [search_context_server],
+                    "args": [aws_context_server],
                     "env": env,
                 }
             }

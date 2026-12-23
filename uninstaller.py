@@ -3,7 +3,7 @@
 AWS Context uninstaller.
 
 Deletes:
-  1) search-context MCP AgentCore Runtime via ``MCP/search-context/uninstaller.py``
+  1) aws-context MCP AgentCore Runtime via ``MCP/aws-context/uninstaller.py``
   2) project-owned Agent Context, Connections, and IAM roles
 
 Does NOT delete:
@@ -330,11 +330,11 @@ def delete_query_table(cfg: Dict[str, Any]) -> bool:
     return removed
 
 
-def uninstall_search_context_mcp(*, yes: bool = False) -> int:
-    """Remove search-context MCP runtime/ECR/role via MCP uninstaller."""
-    script = ROOT / "MCP" / "search-context" / "uninstaller.py"
+def uninstall_aws_context_mcp(*, yes: bool = False) -> int:
+    """Remove aws-context MCP runtime/ECR/role via MCP uninstaller."""
+    script = ROOT / "MCP" / "aws-context" / "uninstaller.py"
     logger.info(
-        "[search-context] Uninstall MCP/search-context AgentCore Runtime (%s)",
+        "[aws-context] Uninstall MCP/aws-context AgentCore Runtime (%s)",
         script,
     )
     if not script.is_file():
@@ -350,7 +350,7 @@ def uninstall_search_context_mcp(*, yes: bool = False) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Uninstall AWS Context resources and search-context MCP AgentCore Runtime"
+            "Uninstall AWS Context resources and aws-context MCP AgentCore Runtime"
         )
     )
     parser.add_argument(
@@ -360,24 +360,28 @@ def main() -> int:
         help="Skip confirmation prompt",
     )
     parser.add_argument(
+        "--aws-context-only",
         "--search-context-only",
         action="store_true",
-        help="Delete only the search-context MCP runtime (MCP/search-context/uninstaller.py).",
+        dest="aws_context_only",
+        help="Delete only the aws-context MCP runtime (MCP/aws-context/uninstaller.py).",
     )
     parser.add_argument(
+        "--skip-aws-context",
         "--skip-search-context",
         action="store_true",
-        help="Skip search-context MCP cleanup (Agent Context stack only).",
+        dest="skip_aws_context",
+        help="Skip aws-context MCP cleanup (Agent Context stack only).",
     )
     args = parser.parse_args()
 
-    if args.search_context_only:
-        return uninstall_search_context_mcp(yes=args.yes)
+    if args.aws_context_only:
+        return uninstall_aws_context_mcp(yes=args.yes)
 
     cfg = load_config()
     print("Will delete:")
-    if not args.skip_search_context:
-        print("  - search-context MCP AgentCore Runtime / ECR / IAM role")
+    if not args.skip_aws_context:
+        print("  - aws-context MCP AgentCore Runtime / ECR / IAM role")
     print(f"  - Agent Context '{AGENT_CONTEXT_NAME}'")
     print(f"  - Connections '{GLUE_CONNECTION_NAME}', '{KB_CONNECTION_NAME}'")
     print(f"  - IAM roles: {', '.join(ROLE_NAMES)}")
@@ -398,7 +402,7 @@ def main() -> int:
     logger.info("=" * 60)
 
     summary: Dict[str, Any] = {
-        "searchContextMcp": None,
+        "awsContextMcp": None,
         "agentContext": False,
         "connections": [],
         "iamRoles": [],
@@ -406,17 +410,17 @@ def main() -> int:
     }
 
     # MCP first — it depends on Agent Context ARNs in config for policy cleanup.
-    if not args.skip_search_context:
-        rc = uninstall_search_context_mcp(yes=True)
-        summary["searchContextMcp"] = rc
+    if not args.skip_aws_context:
+        rc = uninstall_aws_context_mcp(yes=True)
+        summary["awsContextMcp"] = rc
         if rc != 0:
             logger.warning(
-                "search-context MCP uninstall returned %s; continuing with stack cleanup",
+                "aws-context MCP uninstall returned %s; continuing with stack cleanup",
                 rc,
             )
         cfg = load_config()
     else:
-        logger.info("Skipping search-context MCP uninstall (--skip-search-context)")
+        logger.info("Skipping aws-context MCP uninstall (--skip-aws-context)")
 
     summary["agentContext"] = delete_agent_context(cfg)
     summary["connections"] = delete_connections(cfg)
@@ -443,7 +447,7 @@ def main() -> int:
     ):
         cfg.pop(key, None)
     for key in list(cfg.keys()):
-        if key.startswith("search_context_mcp_"):
+        if key.startswith("aws_context_mcp_") or key.startswith("search_context_mcp_"):
             cfg.pop(key, None)
 
     save_config(cfg)

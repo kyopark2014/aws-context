@@ -1,4 +1,4 @@
-"""Chat endpoint that runs the search-context MCP agent."""
+"""Chat endpoint that runs the aws-context MCP agent."""
 
 from __future__ import annotations
 

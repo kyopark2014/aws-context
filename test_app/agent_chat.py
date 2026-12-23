@@ -1,4 +1,4 @@
-"""Slim ReAct agent that uses search-context MCP tools (+ Skills over MCP guide)."""
+"""Slim ReAct agent that uses aws-context MCP tools (+ Skills over MCP guide)."""
 
 from __future__ import annotations
 
@@ -23,15 +23,15 @@ logger = logging.getLogger("agent-chat")
 _SKILL_MD = (
     Path(__file__).resolve().parent.parent
     / "MCP"
-    / "search-context"
+    / "aws-context"
     / "skills"
-    / "search-context"
+    / "my-aws-context"
     / "SKILL.md"
 )
 
 _BASE_SYSTEM = """\
 당신은 AWS Context 테스트 어시스턴트입니다.
-search-context MCP 도구로 Agent Context(Managed KB + Glue businfo)를 조회합니다.
+aws-context MCP 도구로 Agent Context(Managed KB + Glue businfo)를 조회합니다.
 추측으로 숫자·인용을 만들지 말고, 도구 결과만 근거로 한국어(합니다체)로 답하세요.
 """
 
@@ -56,7 +56,7 @@ def _build_chat_model(cfg: dict[str, Any]):
 
 
 def _mcp_adapter_config(mcp_servers: list[str] | None) -> dict[str, Any]:
-    fragment = mcp_config.load_selected_config(mcp_servers or ["search-context"])
+    fragment = mcp_config.load_selected_config(mcp_servers or ["aws-context"])
     servers = fragment.get("mcpServers") or {}
     out: dict[str, Any] = {}
     for name, cfg in servers.items():
@@ -93,13 +93,13 @@ async def _run_agent_async(
     cfg = load_config(force=True)
     adapter_cfg = _mcp_adapter_config(mcp_servers)
     if not adapter_cfg.get("mcpServers"):
-        raise RuntimeError("No MCP servers configured (expected search-context)")
+        raise RuntimeError("No MCP servers configured (expected aws-context)")
 
     skill_body = _load_skill_body()
     system = _BASE_SYSTEM
     if skill_body:
         system += (
-            "\n\n# search-context skill (skill://search-context/SKILL.md)\n"
+            "\n\n# my-aws-context skill (skill://my-aws-context/SKILL.md)\n"
             "MCP Skills over MCP로 게시된 지침입니다. 도구 선택 시 따르세요.\n\n"
             f"{skill_body}\n"
         )
@@ -116,7 +116,7 @@ async def _run_agent_async(
     async with MCPAdapter(adapter_cfg) as adapter:
         tools = await adapter.list_tools()
         if not tools:
-            raise RuntimeError("No MCP tools loaded from search-context")
+            raise RuntimeError("No MCP tools loaded from aws-context")
         emit({"type": "status", "message": f"MCP tools: {[t.name for t in tools]}"})
 
         model = _build_chat_model(cfg)

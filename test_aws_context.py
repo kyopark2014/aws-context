@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual smoke tests for AWS Context (search-context client).
+"""Manual smoke tests for AWS Context (aws-context client).
 
 Run from repo:
   cd aws-context && python3 test_aws_context.py
@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-CLIENT_DIR = ROOT / "MCP" / "search-context"
+CLIENT_DIR = ROOT / "MCP" / "aws-context"
 if str(CLIENT_DIR) not in sys.path:
     sys.path.insert(0, str(CLIENT_DIR))
 

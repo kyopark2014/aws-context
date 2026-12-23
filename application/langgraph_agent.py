@@ -60,7 +60,7 @@ capture_prefix = "captures"
 
 s3_bucket = config.get("s3_bucket")
 
-# tool name → MCP server name (for UI labels like ``Tools: foo (search-context)``)
+# tool name → MCP server name (for UI labels like ``Tools: foo (aws-context)``)
 mcp_tool_servers: dict[str, str] = {}
 # toolUseId → skill name (survive streaming partial JSON / result notify)
 _skill_name_by_tool_use_id: dict[str, str] = {}

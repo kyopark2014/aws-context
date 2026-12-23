@@ -7,7 +7,7 @@ Creates:
   2) Bedrock Managed Knowledge Base ``aws-context-managed-kb`` (+ Context connection)
   3) Agent Context that maps both connections
   4) IAM ingestion / data-access roles
-  5) search-context MCP AgentCore Runtime via ``MCP/search-context/installer.py``
+  5) aws-context MCP AgentCore Runtime via ``MCP/aws-context/installer.py``
 
 Creates the Managed KB if missing. Glue ``businfo`` must already exist.
 """
@@ -1029,11 +1029,11 @@ def smoke_test(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return results
 
 
-def deploy_search_context_mcp() -> int:
-    """Deploy / update search-context MCP via ``MCP/search-context/installer.py``."""
-    installer = ROOT / "MCP" / "search-context" / "installer.py"
+def deploy_aws_context_mcp() -> int:
+    """Deploy / update aws-context MCP via ``MCP/aws-context/installer.py``."""
+    installer = ROOT / "MCP" / "aws-context" / "installer.py"
     logger.info(
-        "[search-context] Deploy MCP/search-context AgentCore Runtime (%s)",
+        "[aws-context] Deploy MCP/aws-context AgentCore Runtime (%s)",
         installer,
     )
     if not installer.is_file():
@@ -1106,7 +1106,9 @@ def install_agent_context_stack() -> Dict[str, Any]:
     # Preserve already-synced MCP keys if reinstalling Agent Context only.
     existing = load_json(CONFIG_PATH)
     for key, value in existing.items():
-        if key.startswith("search_context_mcp_") and key not in cfg:
+        if (
+            key.startswith("aws_context_mcp_") or key.startswith("search_context_mcp_")
+        ) and key not in cfg:
             cfg[key] = value
 
     logger.info("[7/8] Persisting config + smoke test")
@@ -1135,44 +1137,54 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Deploy AWS Context (Agent Context + connections) and "
-            "search-context MCP AgentCore Runtime"
+            "aws-context MCP AgentCore Runtime"
         )
     )
     parser.add_argument(
+        "--skip-aws-context",
         "--skip-search-context",
         action="store_true",
-        help="Skip search-context MCP AgentCore Runtime deploy (Agent Context only).",
+        dest="skip_aws_context",
+        help="Skip aws-context MCP AgentCore Runtime deploy (Agent Context only).",
     )
     parser.add_argument(
+        "--aws-context-only",
         "--search-context-only",
         action="store_true",
-        help="Deploy only the search-context MCP runtime (MCP/search-context/installer.py).",
+        dest="aws_context_only",
+        help="Deploy only the aws-context MCP runtime (MCP/aws-context/installer.py).",
     )
     args = parser.parse_args(argv)
 
-    if args.search_context_only:
-        return deploy_search_context_mcp()
+    if args.aws_context_only:
+        return deploy_aws_context_mcp()
 
     install_agent_context_stack()
 
-    if args.skip_search_context:
-        logger.info("Skipping search-context MCP deploy (--skip-search-context)")
+    if args.skip_aws_context:
+        logger.info("Skipping aws-context MCP deploy (--skip-aws-context)")
         return 0
 
-    logger.info("[8/8] Deploying search-context MCP AgentCore Runtime")
-    rc = deploy_search_context_mcp()
+    logger.info("[8/8] Deploying aws-context MCP AgentCore Runtime")
+    rc = deploy_aws_context_mcp()
     if rc != 0:
         logger.error(
-            "search-context MCP deploy failed (exit %s); "
-            "retry: python installer.py --search-context-only",
+            "aws-context MCP deploy failed (exit %s); "
+            "retry: python installer.py --aws-context-only",
             rc,
         )
         return rc
 
     cfg = load_json(CONFIG_PATH)
-    print("\nsearch-context MCP")
-    print(f"  Runtime ARN : {cfg.get('search_context_mcp_runtime_arn')}")
-    print(f"  MCP URL     : {cfg.get('search_context_mcp_url')}")
+    print("\naws-context MCP")
+    print(
+        "  Runtime ARN : "
+        f"{cfg.get('aws_context_mcp_runtime_arn') or cfg.get('search_context_mcp_runtime_arn')}"
+    )
+    print(
+        "  MCP URL     : "
+        f"{cfg.get('aws_context_mcp_url') or cfg.get('search_context_mcp_url')}"
+    )
     return 0
 
 

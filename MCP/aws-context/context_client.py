@@ -1,4 +1,4 @@
-"""AWS Context API helpers for search-context MCP."""
+"""AWS Context API helpers for aws-context MCP."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Any
 import boto3
 from botocore.config import Config
 
-logger = logging.getLogger("search-context.client")
+logger = logging.getLogger("aws-context.client")
 
 _ROOT = Path(__file__).resolve().parent
 # Local MCP / Docker image → parent aws-context project config.
@@ -40,7 +40,7 @@ def load_config() -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(
             f"config.json not found at {path}. Run aws-context/installer.py "
-            "(Agent Context) then MCP/search-context/installer.py, "
+            "(Agent Context) then MCP/aws-context/installer.py, "
             "or set AWS_CONTEXT_CONFIG."
         )
     with path.open(encoding="utf-8") as f:
