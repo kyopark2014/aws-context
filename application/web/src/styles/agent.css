@@ -3152,6 +3152,14 @@ a.chat-loaded-file-open:hover .chat-loaded-file-name {
   background: #e8a23a;
 }
 
+.tool-timeline-row.is-error .tool-timeline-dot {
+  background: #d14343;
+}
+
+.tool-timeline-row.is-error .tool-timeline-label {
+  color: #d14343;
+}
+
 .tool-timeline-line {
   display: flex;
   align-items: center;
