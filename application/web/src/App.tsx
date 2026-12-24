@@ -819,6 +819,7 @@ export default function App() {
               waiting={activeStream.streaming}
               streamEvents={activeStream.streamEvents}
               streamText={activeStream.streamText}
+              context={activeStream.context}
               queuedMessages={activeQueuedMessages}
               queuePaused={activeQueuePaused}
               onRemoveQueued={handleRemoveQueued}
