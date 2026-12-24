@@ -166,6 +166,13 @@ def _set_final_text_in_timeline(
     timeline.append({"type": "text", "data": stripped})
 
 
+def _keep_received_at(existing: dict[str, Any], mapped: dict[str, Any]) -> dict[str, Any]:
+    """A repeated event for the same call keeps the time it was first seen."""
+    if existing.get("receivedAt"):
+        mapped["receivedAt"] = existing["receivedAt"]
+    return mapped
+
+
 def _upsert_tool_event(tool_events: list[dict[str, Any]], mapped: dict[str, Any]) -> None:
     if mapped["type"] == "info":
         data = str(mapped.get("data", ""))
@@ -203,14 +210,22 @@ def _upsert_tool_event(tool_events: list[dict[str, Any]], mapped: dict[str, Any]
                 # Keep prior input when the new one is empty/corrupt interleaved JSON.
                 if not _input_is_usable(mapped.get("input")) and existing.get("input"):
                     merged["input"] = existing["input"]
-                tool_events[i] = merged
+                tool_events[i] = _keep_received_at(existing, merged)
                 return
         if mapped["type"] == "tool":
             tool_name = mapped.get("tool")
             if tool_name:
                 for i in range(len(tool_events) - 1, -1, -1):
                     existing = tool_events[i]
-                    if existing.get("type") == "tool" and existing.get("tool") == tool_name:
+                    existing_id = existing.get("toolUseId")
+                    # Fold only into a card that still has a placeholder id, so
+                    # parallel calls of one tool each keep their own card.
+                    if (
+                        existing.get("type") == "tool"
+                        and existing.get("tool") == tool_name
+                        and (not existing_id or existing_id == tool_name)
+                    ):
+                        mapped = _keep_received_at(existing, mapped)
                         if mapped.get("toolUseId") and mapped["toolUseId"] != tool_name:
                             tool_events[i] = {
                                 **mapped,
@@ -240,6 +255,11 @@ def _track_tool_event(
     """Persist tool events and backfill tool call when only result arrives."""
     events_to_emit = [mapped]
     tool_use_id = mapped.get("toolUseId")
+
+    # Stamp when the server first saw this call/result so the duration shown in
+    # the timeline survives a refresh (events are stored with the message).
+    if mapped["type"] in ("tool", "tool_result") and "receivedAt" not in mapped:
+        mapped["receivedAt"] = int(time.time() * 1000)
 
     if mapped["type"] == "tool":
         if not mapped.get("skillName"):
