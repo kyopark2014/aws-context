@@ -1,0 +1,222 @@
+calling agentic_retrieve: '보험 상품 특징은?'
+elapsed_sec=9.5
+ok=True citationCount=2 retrievedCount=34
+payload_bytes=10214
+--- answer ---
+보험 상품의 특징에 관한 정보는 찾지 못했습니다. 보험 상품, 보험 상품 특징, insurance product를 검색했지만 관련 문서나 데이터셋이 없었습니다.
+
+검색에서 확인된 내용은 다음 두 가지입니다.
+- **지식 베이스 문서**: `Entra_ID_PDF.md`뿐이었습니다. Claude Desktop 사용자를 Microsoft Entra ID로 로그인시키는 설정 가이드입니다. 앱 등록, API 권한, App Role, 테스트 사용자 설정을 다루며 보험과는 관련이 없습니다.
+- **데이터 테이블**: `businfo` 데이터베이스의 `businfo`와 `businfo_parquet`뿐입니다. 버스 도착·잔여 좌석 이벤트 데이터이며 컬럼은 predicttime, routeid, timestamp, plateno, remainseatcnt 등입니다.
+
+보험 상품 문서를 추가하거나 상품명(예: 종신보험, 실손보험)을 알려 주시면 다시 찾아보겠습니다.
+--- citations ---
+[
+  {
+    "startIndex": 0,
+    "endIndex": 270,
+    "references": [
+      {
+        "nodeId": "document:GMXIWJBQNH%3AMGF14QQALZ%3As3%3A%2F%2Fstorage-for-aws-context-262976740991-us-west-2%2Fksdyb%2Fdocuments%2Fmarkdown%2FEntra_ID_PDF.md"
+      }
+    ]
+  },
+  {
+    "startIndex": 271,
+    "endIndex": 425,
+    "references": [
+      {
+        "nodeId": "glueTable:arn%3Aaws%3Aglue%3Aus-west-2%3A262976740991%3Atable%2Fbusinfo%2Fbusinfo"
+      },
+      {
+        "nodeId": "glueTable:arn%3Aaws%3Aglue%3Aus-west-2%3A262976740991%3Atable%2Fbusinfo%2Fbusinfo_parquet"
+      }
+    ]
+  }
+]
+--- retrievedContext (documentId + text) ---
+[0] documentId=s3://storage-for-aws-context-262976740991-us-west-2/ksdyb/documents/markdown/Entra_ID_PDF.md
+    text=>
+> **[주의]** Allow public client flows = Yes를 빠뜨리면 로그인 마지막 단계(토큰 교환)에서 invalid_client가 납니다.
+
+### 2.2 관리 화면(admin-ui) 로그인용 (CloudFront 생성 후)
+
+관리 화면은 localhost가 아니라 HTTPS 리디렉션 주소만 허용됩니다. CloudFront 도메인은 배포 중(45-cloudfront.sh)에 정해지므로, 그 뒤에 등록합니다.
+
+1. Manage → Authentication → + Add a platform → Web
+2. 값을 넣고 Configure → Save를 누릅니다.
+
+| 항목 | 값 |
+|---|---|
+| Redirect URIs | `https://<ADMIN_UI_CF_DOMAIN>/api/auth/callback` |
+| Front-channel logout URL | `https://<ADMIN_UI_CF_DOMAIN>/` (비워도 로그인에는 문제없음) |
+| Implicit grant (Access tokens / ID tokens) | 체크하지 않음 |
+
+- 기존 Mobile and desktop applications 플랫폼은 그대로 둡니다. 한 앱에 두 플랫폼이 함께 있어도 서로 충돌하지 않습니다.
+- 이 등록이 끝난 뒤 게이트웨이를 Entra로 전환합니다(50-oidc-entra-upgrade.sh).
+
+## 3. API 권한 (refresh token에 필요)
+
+1. Manage → API permissions → + Add a permission → Microsoft Graph → Delegated permissions
+## Page 3
+
+2. OpenId permissions에서 **openid, profile, email, offline_access**를 체크하고 Add permissions를 누릅니다.
+3. 목록 위 Grant admin consent for <테넌트명> → Yes를 누릅니다. Status 열이 모두 초록 체크로 바뀌면 됩니다.
+
+> [주의] `offline_access`가 없으면 refresh token이 나오지 않습니다. 그러면 토큰이 만료되는 약 1시간마다 다시 로그인해야 합니다.
+
+## 4. email 클레임
+
+1. Manage → Token configuration → + Add optional claim
+2. Token type은 ID를 고르고, **email**을 체크한 뒤 Add를 누릅니다.
+3. "Turn on the Microsoft Graph email permission" 창이 뜨면 체크하고 Add를 누릅니다.
+
+> 사용자 계정에 Email 속성이 비어 있으면 토큰에 email이 들어가지 않습니다. 그러면 게이트웨이에는 사용자가 `<sub>@unknown`으로 기록됩니다(7단계 참고).
+
+## 5. App Roles (팀·관리자 구분)
+
+게이트웨이는 토큰의 **roles** 클레임을 읽어 사용자의 팀과 관리자 여부를 정합니다. 그룹 클레임은 GUID로 오고 그룹이 200개를 넘으면 잘리는 문제가 있어서, 그룹 대신 App Role을 씁니다.
+
+Manage → App roles → + Create app role에서 하나씩 만듭니다.
+
+| Display name | Allowed member types | Value (토큰에 실리는 값) | 의미 |
+|---|---|---|---|
+| Claude TeamA | Users/Groups | `Claude_TeamA` | 팀 TeamA |
+| Claude TeamB | Users/Groups | `Claude_TeamB` | 팀 TeamB |
+| Claude Admin | Users/Groups | `ClaudeAdmin` | 게이트웨이 관리자 |
+
+- 각 역할마다 Description은 자유롭게 넣고, Do you want to enable this app role?을 체크한 뒤 Apply를 누릅니다.
+
+> [주의] Value 규칙
+> - 팀 역할은 반드시 `Claude_` 뒤에 팀 이름을 붙입니다. 밑줄(_)은 `Claude_` 뒤 한 번만 씁니다. 게이트웨이가 밑줄을 부서/팀 구분자로 쓰기 때문입니다. 팀 이름에는 하이폰(Team-Infra)을 쓰세요.
+> - Display name이 아니라 Value가 토큰에 실립니다. 대소문자와 밑줄 글해까지 정확히 맞춰야 합니다.
+> - 관리자 역할 Value(ClaudeAdmin)는 게이트웨이 설정 ADMIN_GROUPS와 같아야 합니다.
+
+## 6. 클라이언트 시크릿 (관리 화면 로그인용)
+
+1. Manage → Certificates & secrets → Client secrets 탭 → + New client secret
+2. 설명과 만료 기간을 정하고 Add를 누릅니다.
+3. 만들어진 줄의 Value 열을 바로 복사합니다.
+
+> [주의] Secret ID가 아니라 Value를 복사하세요. Secret ID(GUID, 36자)를 넣으면 관리 화면 로그인이 `AADSTS7000215 (invalid client secret)`으로 실패합니다. Value는 보통 ~가 섞인 약 40자 문자열이고, 화면을 떠나면 다시 볼 수 없습니다.
+> - 시크릿은 .env나 git에 저장하지 마세요. 실행할 때만 넣고, 운영 환경에서는 AWS Secrets Manager에 보관합니다.
+> - 만료일을 달력에 적어 두세요. 만료되면 관리 화면 로그인이 실패합니다.
+## Page 4
+
+# 7. 테스트 사용자 만들기
+
+Entra ID → Users → All users → + New user → Create new user
+
+| 항목 | 값 |
+|---|---|
+| User principal name | 예: dev01, cowork01, admin01 (도메인은 기본값) |
+| Password=[REDACTED_PASSWORD] 자동 생성 값을 복사해둠 | |
+| Properties 탭 → Contact information → Email | UPN과 같은 주소 (꼭 채우기) |
+
+Review + create → Create를 누릅니다.
+
+> **[TIP]** 처음 로그인 시 비밀번호 변경 화면이 나옵니다. 데모 중에 이 화면이 끼어들지 않게 하려면, 미리 시크릿 창에서 https://myapps.microsoft.com 에 각 사용자로 한 번씩 로그인해 비밀번호를 바꿔 두세요.
+
+# 8. (선택) 그룹 만들기
+
+Entra ID → Groups → All groups → + New group에서 Group type을 Security로 하고, 팀별 그룹(예: **TeamA**)을 만들어 사용자를 넣습니다.
+
+> **[주의]** 그룹에 역할을 주는 것(9단계)은 Entra ID P1/P2 라이선스가 있어야 토큰에 반영됩니다. 무료 테넌트라면 이 단계는 건너뛰고 9단계에서 사용자에게 직접 역할을 주세요.
+
+# 9. 사용자에게 역할 지정
+
+이 단계만 메뉴가 다릅니다. App registrations가 아니라 Enterprise applications에서 합니다.
+
+Entra ID → Enterprise applications → All applications → **llm-gateway-poc** → Manage → Users and groups → + Add user/group
+
+- 한 번에 역할 하나만 지정할 수 있어서, 역할마다 반복합니다.
+
+| 사용자 | 역할 |
+|---|---|
+| dev01 | Claude TeamA |
+| cowork01 | Claude TeamB |
+| admin01 | Claude TeamA |
+| admin01 | Claude Admin |
+
+> **[주의]** 관리자에게도 팀 역할을 꼭 같이 주세요. 게이트웨이는 팀이 맞지 않는 사용자를 거부합니다(`OIDC_REJECT_UNMATCHED_GROUPS=true`). 그래서 `ClaudeAdmin`만 있으면 로그인할 때 `403 no_matching_team_group0`l 납니다.
+>
+> **[주의]** 무료 테넌트에서는 그룹에 준 역할이 토큰에 들어가지 않습니다. 사용자에게 직접 지정한 역할만 들어갑니다. 위 표처럼 사용자(User) 단위로 지정하세요.
+
+(권장) 역할이 없는 사용자 막기: 같은 앱의 Manage → Properties → Assignment required? = Yes → Save로 바꾸면, 역할이 없는 사용자는 로그인 자체가 거부됩니다.
+## Page 5
+
+# 10. 게이트웨이에 넣을 값
+
+```
+ENTRA_TENANT_ID=<Directory (tenant) ID>
+[1] documentId=s3://storage-for-aws-context-262976740991-us-west-2/ksdyb/documents/markdown/Entra_ID_PDF.md
+    text=- **관리 화면·앱 분리**: 리허설에서는 CLI와 관리 화면이 앱 하나를 같이 썼습니다. 운영에서는 관리 화면용 앱을 따로 등록하는 게 좋습니다. 그래야 토큰 대상(aud)이 구분되고, 시크릿을 쓰는 클라이언트와 쓰는 클라이언트가 섞이지 않으며, 관리 화면에만 관리자 지정과 조건부 액세스를 따로 걸 수 있습니다.
+- **그룹 기반 지정**: P1/P2 라이선스가 있으면 팀 그룹에 역할을 지정해 인사 이동이 자동으로 반영되게 합니다.
+- **Assignment required = Yes**, 조건부 액세스(MFA, 관리 기기), 로그인 빈도 정책을 회사 기준에 맞춥니다.
+[2] documentId=s3://storage-for-aws-context-262976740991-us-west-2/ksdyb/documents/markdown/Entra_ID_PDF.md
+    text=- **Assignment required = Yes**, 조건부 액세스(MFA, 관리 기기), 로그인 빈도 정책을 회사 기준에 맞춥니다.
+- **dev-login 끄기**: 운영 환경에서는 게이트웨이의 dev-login을 반드시 끕니다(`DEV_LOGIN_ENABLED=false`).
+- **시크릿 만료 관리**: 시크릿 만료 전에 새로 발급하고 Secrets Manager 값을 바꾸는 절차를 운영 문서에 넣습니다.
+[3] documentId=None
+    text=
+[4] documentId=None
+    text=
+[5] documentId=None
+    text=
+[6] documentId=None
+    text=
+[7] documentId=None
+    text=
+[8] documentId=None
+    text=
+[9] documentId=None
+    text=
+[10] documentId=None
+    text=
+[11] documentId=None
+    text=
+[12] documentId=None
+    text=
+[13] documentId=None
+    text=
+[14] documentId=None
+    text=
+[15] documentId=None
+    text=
+[16] documentId=None
+    text=
+[17] documentId=None
+    text=
+[18] documentId=None
+    text=
+[19] documentId=None
+    text=
+[20] documentId=None
+    text=
+[21] documentId=None
+    text=
+[22] documentId=None
+    text=
+[23] documentId=None
+    text=
+[24] documentId=None
+    text=
+[25] documentId=None
+    text=
+[26] documentId=None
+    text=
+[27] documentId=None
+    text=
+[28] documentId=None
+    text=
+[29] documentId=None
+    text=
+[30] documentId=None
+    text=
+[31] documentId=None
+    text=
+[32] documentId=None
+    text=
+[33] documentId=None
+    text=
+OK
